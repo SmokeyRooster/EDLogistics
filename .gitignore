@@ -1,0 +1,46 @@
+# Personal config, logs, caches, and runtime state (never commit)
+user_config.json
+chime_settings.json
+carrier_timers.json
+navigation_state.json
+navigation_bodies_cache.json
+station_market_cache.json
+window_geometry.json
+logs/
+*.log
+
+# Python / build artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+build/
+dist/
+Public Build/
+Public Build - */
+*.zip
+.pytest_cache/
+*.tmp
+
+# Local working, diagnostic, and scratch folders/files
+AGENTS.md
+Atlas/
+EDLogistics - No SrvSurvey Fork/
+Ananke Info/
+Archive/
+Diagnostic Files/
+Implementation Discussions/
+Manifest Generator/
+Moodsy Logs/
+Update Docs/
+scripts/
+*.csv
+*.skill
+API.md
+GALTEAN_DISPATCH_API_REQUEST.txt
+GALTEAN_DISPATCH_VERIFICATION_REQUEST.txt
+GEMINI_HANDOFF.md
+How to open back into existing agy conversation.txt
+MEMORY.md
+Non-Member plan and updates.md
+RAVEN_COLONIAL_API_SPEC.md
