@@ -19,13 +19,18 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger("EDLogisticsWebView2.CommunitySync")
 
+try:
+    from enhanced_ingest import EnhancedIngest
+except Exception:  # pragma: no cover
+    EnhancedIngest = None  # type: ignore[assignment,misc]
+
 EDDN_UPLOAD_URL = "https://eddn.edcd.io:4430/upload/"
 EDSM_JOURNAL_URL = "https://www.edsm.net/api-journal-v1"
 EDSM_DISCARD_URL = "https://www.edsm.net/api-journal-v1/discard"
 EDSM_RANKS_URL = "https://www.edsm.net/api-commander-v1/get-ranks"
-ANANKE_HEALTH_URL = "https://ananke.projectgaltea.org/api/health"
-ANANKE_EDMC_BATCH_URL = "https://ananke.projectgaltea.org/api/edmc/batch"
-ANANKE_V2_INGEST_URL = "https://ananke.projectgaltea.org/api/v2/ingest/batch"
+ANANKE_HEALTH_URL = "https://gdr.projectgaltea.org/api/health"
+ANANKE_EDMC_BATCH_URL = "https://gdr.projectgaltea.org/api/edmc/batch"
+ANANKE_V2_INGEST_URL = "https://gdr.projectgaltea.org/api/v2/ingest/batch"
 
 ANANKE_DISALLOWED_KEYS = {
     "Commander", "FID", "Credits", "Loan", "ShipID", "SquadronName",
@@ -468,6 +473,77 @@ def verify_edsm_key(cmdr_name: str, api_key: str, app_version: str = "2.5.1") ->
         return {"ok": False, "error": re.sub(r"apiKey=[^&\s]+", "apiKey=<REDACTED>", str(exc))}
 
 
+NOT_MATCHED = ("The GDR could not match this commander. Allow sending the commander name, or sign in to Atlas with this commander once.")
+
+
+def _public_parts(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """A system record without anything personal: system, stations, market, outfitting, shipyard."""
+    out = {k: v for k, v in rec.items() if k not in ("_v2", "bodies", "stations", "_cmdr")}
+    if rec.get("stations"):
+        out["stations"] = [{k: v for k, v in st.items() if k != "bartender"} for st in rec["stations"]]
+    return out
+
+
+def _merge_system(old: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
+    """Combine two queued records of one system without losing entries; `new` wins on conflicts."""
+    out = dict(old)
+    for key, val in new.items():
+        if key == "_v2":
+            extras = {k: list(v) for k, v in (old.get("_v2") or {}).items()}
+            for name, items in (val or {}).items():
+                extras.setdefault(name, []).extend(items)
+            out["_v2"] = extras
+        elif key in ("stations", "bodies"):
+            id_key = "marketId" if key == "stations" else "bodyId"
+            rows = [dict(r) for r in old.get(key) or []]
+            for row in val or []:
+                ident = row.get(id_key) if row.get(id_key) is not None else row.get("name")
+                hit = next((r for r in rows
+                            if (r.get(id_key) if r.get(id_key) is not None else r.get("name")) == ident), None)
+                if hit is None:
+                    rows.append(dict(row))
+                else:
+                    hit.update(row)
+            out[key] = rows
+        else:
+            out[key] = val
+    return out
+
+
+def _split_batch(systems: List[Dict[str, Any]], max_systems: int, max_entries: int,
+                 max_bytes: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return (records for this request, records that stay queued)."""
+    taken: List[Dict[str, Any]] = []
+    rest: List[Dict[str, Any]] = []
+    entries_left = max_entries
+    bytes_left = max_bytes - 1024  # room for the envelope
+    for rec in systems:
+        if len(taken) >= max_systems:
+            rest.append(rec)
+            continue
+        now_part: Dict[str, List[Any]] = {}
+        later: Dict[str, List[Any]] = {}
+        for name, items in (rec.get("_v2") or {}).items():
+            fits = list(items)[:entries_left]
+            entries_left -= len(fits)
+            if fits:
+                now_part[name] = fits
+            if len(items) > len(fits):
+                later[name] = list(items)[len(fits):]
+        part = dict(rec, _v2=now_part)
+        size = len(json.dumps(part, separators=(",", ":")).encode("utf-8")) + 1
+        if taken and size > bytes_left:
+            rest.append(rec)
+            entries_left += sum(len(v) for v in now_part.values())
+            continue
+        bytes_left -= size
+        taken.append(part)
+        if later:
+            base = {k: v for k, v in rec.items() if k not in ("stations", "bodies", "_v2")}
+            rest.append(dict(base, _v2=later))
+    return taken, rest
+
+
 class CommunitySyncEngine:
     """Background worker for live EDDN and EDSM uploads."""
 
@@ -479,10 +555,35 @@ class CommunitySyncEngine:
         self._queue: queue.Queue = queue.Queue()
         self._edsm_buffers: Dict[str, List[Dict[str, Any]]] = {}
         self._edsm_discard: Optional[set] = None
-        self._ananke_buffers: Dict[int, Dict[str, Any]] = {}
+        self._ananke_buffers: Dict[Tuple[str, int], Dict[str, Any]] = {}  # (commander FID, id64)
+        self._ananke_blocked: Dict[str, float] = {}  # FID -> held until, after a 403
         self._ananke_v2_supported: bool = False
         self._ananke_last_probe_ts: float = 0.0
         self._ananke_last_flush_ts: float = time.time()
+        self._ananke_system_records: Dict[int, Dict[str, Any]] = {}
+        self._ananke_health: Dict[str, Any] = {
+            "superIngest": True,
+            "lists": {"prospecting", "exobiology", "codex", "settlements", "colonisation_depots",
+                      "signals", "communityGoals", "corridors", "slots", "facilities", "plans", "app"},
+            "stationLists": {"market", "outfitting", "shipyard", "bartender"},
+            "appKinds": {"carrier_target", "hauling", "trip", "note"},
+            "batchSystems": 250,
+            "batchBytes": 8 * 1024 * 1024,
+            "batchEntries": 500,
+        }
+        # After a 401 we stop sending until the key changes.
+        self._ananke_auth_fp: str = ""
+        self._ananke_auth_until: float = 0.0
+        # System updates are kept on disk until the server accepts them (entry 24)
+        queue_dir = os.path.dirname(str(self.config.get("enhanced_queue_path") or ""))
+        self._ananke_queue_path = os.path.join(queue_dir, "ananke_batch_queue.json") if queue_dir else ""
+        self._ananke_dirty = False
+        self._ananke_fresh = False  # something new to send
+        self._ananke_saved_ts = 0.0
+        self._ananke_next_try = 0.0
+        self._ananke_limit: Dict[str, Dict[str, int]] = {}  # per FID, smaller limits after a 400/413
+        self._ananke_flush_lock = threading.Lock()
+        self._load_ananke_queue()
         self._commodity_dedup_cache: Dict[int, Tuple[str, float]] = {}
         self.stats: Dict[str, Any] = {
             "eddn_sent": 0,
@@ -493,6 +594,15 @@ class CommunitySyncEngine:
             "last_error": "",
         }
         self._recent_logs: List[Dict[str, Any]] = []
+        self.enhanced = None
+        if EnhancedIngest is not None:
+            try:
+                self.enhanced = EnhancedIngest(app_version, str(self.config.get("enhanced_queue_path") or ""))
+                self.enhanced.update_config(self.config)
+                if self.config.get("enhanced_queue_path"):
+                    self.enhanced.start()
+            except Exception as exc:
+                logger.warning("Enhanced ingest unavailable: %s", exc)
         self._stop_event = threading.Event()
         self._worker = threading.Thread(target=self._run_loop, daemon=True)
         self._worker.start()
@@ -500,10 +610,18 @@ class CommunitySyncEngine:
     def stop(self) -> None:
         """Stop the background worker and flush pending Ananke/EDSM batches."""
         self._stop_event.set()
+        if self._worker is not threading.current_thread():
+            self._worker.join(timeout=3.0)
+        if self.enhanced is not None:
+            try:
+                self.enhanced.stop()
+            except Exception:
+                pass
         try:
             self._flush_ananke_batches()
         except Exception:
             pass
+        self._save_ananke_queue()
         try:
             self._flush_batches()
         except Exception:
@@ -512,6 +630,16 @@ class CommunitySyncEngine:
     def update_config(self, config: Dict[str, Any]) -> None:
         with self.lock:
             self.config = dict(config or {})
+            api_key = str(self.config.get("ananke_api_key") or "").strip()
+            fp = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12] if api_key else ""
+            if fp and fp != self._ananke_auth_fp:
+                self._ananke_auth_fp = ""
+                self._ananke_auth_until = 0.0
+            if self.enhanced is not None:
+                keep = self.enhanced.cfg.get("enhanced_queue_path")
+                merged = dict(self.config)
+                merged.setdefault("enhanced_queue_path", keep)
+                self.enhanced.update_config(merged)
 
     def _record_log(self, provider: str, target: str, ok: bool, status: int, detail: str) -> None:
         entry = {
@@ -531,7 +659,61 @@ class CommunitySyncEngine:
         with self.lock:
             out = dict(self.stats)
             out["recent_logs"] = list(self._recent_logs)
+            if self.enhanced is not None:
+                enh_st = self.enhanced.get_status()
+                out["enhanced"] = enh_st
+                if not out.get("last_error") and self.config.get("enhanced_enabled") and enh_st.get("last_error"):
+                    out["last_error"] = enh_st["last_error"]
             return out
+
+    def queue_places_update(
+        self,
+        system_id64: int,
+        system_name: str,
+        cmdr: str = "",
+        pos: Any = None,
+        slots: Optional[List[Dict[str, Any]]] = None,
+        facilities: Optional[List[Dict[str, Any]]] = None,
+        plans: Optional[List[Dict[str, Any]]] = None,
+        app: Optional[List[Dict[str, Any]]] = None,
+        fid: str = "",
+    ) -> None:
+        """Queue app-known system data (Entries 15, 16, 23) for /api/v2/ingest/batch."""
+        if system_id64 is None or not system_name:
+            return
+        try:
+            id64 = int(system_id64)
+        except (TypeError, ValueError):
+            return
+        with self.lock:
+            fid = str(fid or "").strip() or self._fid_for(cmdr)
+            sys_rec = self._ananke_buffers.setdefault((fid, id64), {
+                "id64": id64,
+                "name": str(system_name).strip(),
+                "_fid": fid,
+                "_v2": {},
+            })
+            if isinstance(pos, list) and len(pos) == 3:
+                try:
+                    sys_rec["coords"] = {"x": float(pos[0]), "y": float(pos[1]), "z": float(pos[2])}
+                except (TypeError, ValueError):
+                    pass
+            if cmdr:
+                sys_rec["_cmdr"] = str(cmdr).strip()
+            for lname, entries in (("slots", slots), ("facilities", facilities), ("plans", plans), ("app", app)):
+                if isinstance(entries, list) and entries:
+                    sys_rec.setdefault("_v2", {}).setdefault(lname, []).extend(entries)
+            self._ananke_dirty = True
+
+    def get_enhanced_places(
+        self,
+        system_id64: Optional[int] = None,
+        since: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Read back slots, facilities, plans, and app entries via GET /api/enhanced/places."""
+        if self.enhanced is None:
+            return {"ok": False, "error": "Enhanced ingest unavailable."}
+        return self.enhanced.get_places(system_id64=system_id64, since=since)
 
     def _get_ctx(self, journal_dir: str) -> Dict[str, Any]:
         return self.contexts.setdefault(journal_dir, {
@@ -602,9 +784,15 @@ class CommunitySyncEngine:
         except Exception as exc:
             logger.debug("Fallback Fileheader read failed for %s: %s", jdir, exc)
 
-    def on_journal_event(self, ev: Dict[str, Any], journal_dir: str = "", is_live: bool = False) -> None:
+    def on_journal_event(self, ev: Dict[str, Any], journal_dir: str = "", is_live: bool = False,
+                         journal_path: str = "") -> None:
         if not isinstance(ev, dict):
             return
+        if self.enhanced is not None and journal_path:
+            try:
+                self.enhanced.on_event(ev, journal_path, journal_dir, is_live)
+            except Exception as exc:
+                logger.debug("Enhanced ingest event error: %s", exc)
         ev_name = ev.get("event")
         with self.lock:
             ctx = self._get_ctx(journal_dir)
@@ -650,11 +838,22 @@ class CommunitySyncEngine:
                 ctx["fid"] = str(ev.get("FID") or ctx["fid"])
             elif ev_name in ("Location", "FSDJump", "CarrierJump"):
                 ctx["in_main_menu"] = False
-                ctx["system_name"] = str(ev.get("StarSystem") or ctx["system_name"])
-                if ev.get("SystemAddress") is not None:
-                    ctx["system_address"] = ev.get("SystemAddress")
-                if ev.get("StarPos") is not None:
-                    ctx["star_pos"] = ev.get("StarPos")
+                if ev.get("SystemAddress") is not None and ev.get("StarSystem"):
+                    try:
+                        rec_id64 = int(ev.get("SystemAddress"))
+                        rec_name = str(ev.get("StarSystem") or "").strip()
+                        rec_pos = ev.get("StarPos")
+                        rec = {"id64": rec_id64, "name": rec_name}
+                        if _is_valid_star_pos(rec_pos):
+                            rec["pos"] = list(rec_pos)
+                        ctx["system_record"] = rec
+                        self._ananke_system_records[rec_id64] = rec
+                        ctx["system_name"] = rec_name
+                        ctx["system_address"] = rec_id64
+                        if "pos" in rec:
+                            ctx["star_pos"] = rec["pos"]
+                    except (TypeError, ValueError):
+                        pass
             elif ev_name == "Docked":
                 ctx["in_main_menu"] = False
                 ctx["station_name"] = str(ev.get("StationName") or ctx["station_name"])
@@ -677,7 +876,7 @@ class CommunitySyncEngine:
         last_flush = time.time()
         while not self._stop_event.is_set():
             try:
-                item = self._queue.get(timeout=2.0)
+                item = self._queue.get(timeout=0.5)
                 kind, ev, ctx, jdir = item
                 if kind == "journal":
                     self._handle_live_event(ev, ctx, jdir)
@@ -685,9 +884,19 @@ class CommunitySyncEngine:
                 pass
             except Exception as exc:
                 logger.warning("CommunitySync worker error: %s", exc)
-            if time.time() - self._ananke_last_flush_ts >= 15.0:
+            if self.enhanced is not None and self.enhanced._thread is None:
+                try:
+                    self.enhanced.tick()
+                except Exception as exc:
+                    logger.warning("Enhanced ingest tick error: %s", exc)
+            # A changed system, station or market goes at once; held records are retried every 15 s
+            waited = time.time() - self._ananke_last_flush_ts
+            if waited >= 15.0 or (self._ananke_fresh and self._ananke_queue_path and waited >= 1.0):
+                self._ananke_fresh = False
                 self._flush_ananke_batches()
                 self._ananke_last_flush_ts = time.time()
+            if self._ananke_dirty and time.time() - self._ananke_saved_ts >= 5.0:
+                self._save_ananke_queue()
             if time.time() - last_flush >= 60.0:
                 self._flush_batches()
                 last_flush = time.time()
@@ -889,11 +1098,21 @@ class CommunitySyncEngine:
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
             ver = str(data.get("version") or "")
-            v2_ok = bool(data.get("superIngest")) or ver.startswith("2.")
+            ingest_cfg = data.get("ingest") if isinstance(data.get("ingest"), dict) else {}
+            v2_ok = bool(data.get("superIngest")) or bool(ingest_cfg.get("v2")) or ver.startswith("2.")
             proto_str = "v2-super-ingest" if v2_ok else "v1-edmc-batch"
             with self.lock:
                 self._ananke_v2_supported = v2_ok
                 self.stats["ananke_protocol"] = proto_str
+                self._ananke_health = {
+                    "superIngest": bool(data.get("superIngest", True)),
+                    "lists": set(ingest_cfg.get("lists") or self._ananke_health["lists"]),
+                    "stationLists": set(ingest_cfg.get("stationLists") or self._ananke_health["stationLists"]),
+                    "appKinds": set(ingest_cfg.get("appKinds") or self._ananke_health["appKinds"]),
+                    "batchSystems": int(ingest_cfg.get("batchSystems") or 250),
+                    "batchBytes": int(ingest_cfg.get("batchBytes") or (8 * 1024 * 1024)),
+                    "batchEntries": int(ingest_cfg.get("batchEntries") or 500),
+                }
             logger.debug("Ananke health probe: version=%s superIngest=%s -> protocol=%s", ver or "?", data.get("superIngest"), proto_str)
         except Exception as exc:
             logger.debug("Ananke health probe skipped/failed: %s", exc)
@@ -913,17 +1132,60 @@ class CommunitySyncEngine:
             return
 
         ev_name = str(ev.get("event") or "").strip()
-        raw_id64 = ev.get("SystemAddress") if ev.get("SystemAddress") is not None else ctx.get("system_address")
-        sys_name = str(ev.get("StarSystem") or ev.get("System") or ctx.get("system_name") or "").strip()
-        if raw_id64 is None or not sys_name:
-            return
-        try:
-            id64 = int(raw_id64)
-        except (TypeError, ValueError):
+        # Entry 1: id64, name and coords MUST come from one atomic jump/location line
+        id64: Optional[int] = None
+        sys_name: str = ""
+        pos: Any = None
+        if ev_name in ("Location", "FSDJump", "CarrierJump"):
+            if ev.get("SystemAddress") is None or not ev.get("StarSystem"):
+                return
+            try:
+                id64 = int(ev.get("SystemAddress"))
+            except (TypeError, ValueError):
+                return
+            sys_name = str(ev.get("StarSystem") or "").strip()
+            if _is_valid_star_pos(ev.get("StarPos")):
+                pos = list(ev["StarPos"])
+            with self.lock:
+                rec_entry: Dict[str, Any] = {"id64": id64, "name": sys_name}
+                if pos is not None:
+                    rec_entry["pos"] = pos
+                self._ananke_system_records[id64] = rec_entry
+        elif ev.get("SystemAddress") is not None:
+            try:
+                id64 = int(ev.get("SystemAddress"))
+            except (TypeError, ValueError):
+                return
+            with self.lock:
+                rec = self._ananke_system_records.get(id64)
+            if not rec or not rec.get("name"):
+                return
+            sys_name = str(rec["name"])
+            pos = rec.get("pos")
+        else:
+            rec = ctx.get("system_record")
+            if isinstance(rec, dict) and rec.get("id64") is not None and rec.get("name"):
+                id64 = int(rec["id64"])
+                sys_name = str(rec["name"])
+                pos = rec.get("pos")
+            elif ctx.get("system_address") is not None and ctx.get("system_name"):
+                try:
+                    id64 = int(ctx["system_address"])
+                except (TypeError, ValueError):
+                    return
+                sys_name = str(ctx["system_name"]).strip()
+                if _is_valid_star_pos(ctx.get("star_pos")):
+                    pos = list(ctx["star_pos"])
+            else:
+                return
+
+        if not sys_name:
             return
 
         ev_ts = str(ev.get("timestamp") or "").strip()
-        flush_now = False
+        flush_now = ev_name in ("CarrierLocation", "CarrierJump") or (
+            ev_name == "Docked" and str(ev.get("StationType") or "") == "FleetCarrier"
+        )
 
         # Read any companion JSON / Status.json BEFORE acquiring self.lock
         comp_data = None
@@ -954,21 +1216,12 @@ class CommunitySyncEngine:
                 pass
 
         with self.lock:
-            sys_rec = self._ananke_buffers.setdefault(id64, {
+            _ctx_fid = str(ctx.get("fid") or "").strip() or self._fid_for(ctx.get("cmdr"))
+            sys_rec = self._ananke_buffers.setdefault((_ctx_fid, id64), {
                 "id64": id64,
                 "name": sys_name,
-                "bodies": [],
-                "stations": [],
-                "_v2": {
-                    "exobiology": [],
-                    "prospecting": [],
-                    "codex": [],
-                    "settlements": [],
-                    "colonisation_depots": [],
-                    "signals": [],
-                    "corridors": [],
-                    "communityGoals": [],
-                },
+                "_fid": _ctx_fid,
+                "_v2": {},
             })
             if ev_ts:
                 sys_rec["date"] = ev_ts
@@ -976,7 +1229,6 @@ class CommunitySyncEngine:
             if _ctx_cmdr:
                 sys_rec["_cmdr"] = _ctx_cmdr  # v2-only; stripped from v1 at flush
 
-            pos = ev.get("StarPos") or ctx.get("star_pos")
             if isinstance(pos, list) and len(pos) == 3:
                 try:
                     sys_rec["coords"] = {"x": float(pos[0]), "y": float(pos[1]), "z": float(pos[2])}
@@ -1068,7 +1320,7 @@ class CommunitySyncEngine:
                 for src_k, dst_k in field_map.items():
                     if ev.get(src_k) is not None:
                         body_rec[dst_k] = sanitize_ananke_payload(ev[src_k])
-                bodies = sys_rec["bodies"]
+                bodies = sys_rec.setdefault("bodies", [])
                 existing = next((b for b in bodies if (body_id is not None and b.get("bodyId") == body_id) or (body_name and b.get("name") == body_name)), None)
                 if existing is not None:
                     existing.update(body_rec)
@@ -1092,7 +1344,7 @@ class CommunitySyncEngine:
             elif ev_name == "SAAScanComplete":
                 body_id = ev.get("BodyID")
                 body_name = str(ev.get("BodyName") or "").strip()
-                bodies = sys_rec["bodies"]
+                bodies = sys_rec.setdefault("bodies", [])
                 existing = next((b for b in bodies if (body_id is not None and b.get("bodyId") == body_id) or (body_name and b.get("name") == body_name)), None)
                 if existing is not None:
                     existing["wasMapped"] = True
@@ -1105,16 +1357,16 @@ class CommunitySyncEngine:
                 st_rec: Dict[str, Any] = {
                     "marketId": mkt_id,
                     "name": st_name,
-                    "type": ev.get("StationType") or "",
+                    "type": ev.get("StationType") or None,
                     "distanceToArrival": ev.get("DistFromStarLS"),
                     "landingPads": sanitize_ananke_payload(ev.get("LandingPads")),
-                    "services": sanitize_ananke_payload(ev.get("StationServices") or []),
-                    "economies": sanitize_ananke_payload(ev.get("StationEconomies") or []),
+                    "services": sanitize_ananke_payload(ev.get("StationServices")) or None,
+                    "economies": sanitize_ananke_payload(ev.get("StationEconomies")) or None,
                     "carrierDockingAccess": ev.get("CarrierDockingAccess"),
-                    "updateTime": ev_ts,
+                    "updateTime": ev_ts or None,
                 }
-                st_rec = {k: v for k, v in st_rec.items() if v is not None}
-                stations = sys_rec["stations"]
+                st_rec = {k: v for k, v in st_rec.items() if v is not None and v != ""}
+                stations = sys_rec.setdefault("stations", [])
                 existing = next((s for s in stations if (mkt_id is not None and s.get("marketId") == mkt_id) or (st_name and s.get("name") == st_name)), None)
                 if existing is not None:
                     existing.update(st_rec)
@@ -1123,23 +1375,75 @@ class CommunitySyncEngine:
 
             elif ev_name in ("Market", "Shipyard", "Outfitting", "FCMaterials") and comp_data:
                 mkt_id = comp_data.get("MarketID")
-                st_name = str(comp_data.get("StationName") or "").strip()
-                stations = sys_rec["stations"]
-                existing = next((s for s in stations if (mkt_id is not None and s.get("marketId") == mkt_id) or (st_name and s.get("name") == st_name)), None)
-                if existing is None:
-                    existing = {"marketId": mkt_id, "name": st_name}
-                    stations.append(existing)
-                if ev_name == "Market":
-                    existing[comp_key_name] = sanitize_ananke_payload(comp_data.get("Items") or [])
-                elif ev_name == "Shipyard":
-                    existing[comp_key_name] = sanitize_ananke_payload(comp_data.get("PriceList") or [])
-                elif ev_name in ("Outfitting", "FCMaterials"):
-                    existing[comp_key_name] = sanitize_ananke_payload(comp_data.get("Items") or [])
-                if ev_ts:
-                    existing["updateTime"] = ev_ts
+                docked_mid = ctx.get("market_id")
+                if ev_name in ("Market", "Shipyard", "Outfitting") and docked_mid is not None and mkt_id is not None and mkt_id != docked_mid:
+                    pass
+                else:
+                    st_name = str(comp_data.get("StationName") or "").strip()
+                    comp_ts = str(comp_data.get("timestamp") or ev_ts or "").strip()
+                    stations = sys_rec.setdefault("stations", [])
+                    existing = next((s for s in stations if (mkt_id is not None and s.get("marketId") == mkt_id) or (st_name and s.get("name") == st_name)), None)
+                    if existing is None:
+                        existing = {k: v for k, v in (("marketId", mkt_id), ("name", st_name)) if v is not None and v != ""}
+                        stations.append(existing)
+                    if ev_name == "Market":
+                        comms = []
+                        for it in (comp_data.get("Items") or []):
+                            if not isinstance(it, dict):
+                                continue
+                            cname = _clean_eddn_commodity_name(it.get("Name"))
+                            if not cname:
+                                continue
+                            comms.append({
+                                "name": cname,
+                                "buyPrice": int(it.get("BuyPrice") or 0),
+                                "sellPrice": int(it.get("SellPrice") or 0),
+                                "stock": int(it.get("Stock") or 0),
+                                "demand": int(it.get("Demand") or 0),
+                                "stockBracket": _normalize_eddn_bracket(it.get("StockBracket", 0)),
+                                "demandBracket": _normalize_eddn_bracket(it.get("DemandBracket", 0)),
+                            })
+                        if comms and comp_ts:
+                            existing["market"] = {"timestamp": comp_ts, "commodities": comms}
+                    elif ev_name == "Shipyard":
+                        ships = [_clean_eddn_commodity_name(it.get("ShipType")) for it in (comp_data.get("PriceList") or []) if isinstance(it, dict) and it.get("ShipType")]
+                        ships = [s for s in ships if s]
+                        if ships and comp_ts:
+                            existing["shipyard"] = {"timestamp": comp_ts, "ships": ships}
+                    elif ev_name == "Outfitting":
+                        mods = [str(it.get("Name") or "").strip() for it in (comp_data.get("Items") or []) if isinstance(it, dict) and it.get("Name")]
+                        mods = [m for m in mods if m]
+                        if mods and comp_ts:
+                            existing["outfitting"] = {"timestamp": comp_ts, "modules": mods}
+                    elif ev_name == "FCMaterials":
+                        bar_items = []
+                        for it in (comp_data.get("Items") or []):
+                            if not isinstance(it, dict):
+                                continue
+                            bname = _clean_eddn_commodity_name(it.get("Name"))
+                            if not bname:
+                                continue
+                            entry = {
+                                "name": bname,
+                                "price": int(it.get("Price") or 0),
+                                "stock": int(it.get("Stock") or 0),
+                                "demand": int(it.get("Demand") or 0),
+                            }
+                            if it.get("id") is not None:
+                                entry["id"] = it.get("id")
+                            bar_items.append(entry)
+                        if bar_items and comp_ts:
+                            bar_obj: Dict[str, Any] = {"timestamp": comp_ts, "items": bar_items}
+                            cname = str(comp_data.get("CarrierName") or st_name or "").strip()
+                            if cname:
+                                bar_obj["carrierName"] = cname
+                            existing["bartender"] = bar_obj
+                            existing.setdefault("type", "FleetCarrier")
+                    if ev_ts:
+                        existing["updateTime"] = ev_ts
 
             elif ev_name == "ProspectedAsteroid":
-                sys_rec["_v2"]["prospecting"].append(sanitize_ananke_payload({
+                sys_rec["_v2"].setdefault("prospecting", []).append(sanitize_ananke_payload({
                     "content": ev.get("Content"),
                     "motherlodeMaterial": ev.get("MotherlodeMaterial"),
                     "materials": ev.get("Materials") or [],
@@ -1158,10 +1462,10 @@ class CommunitySyncEngine:
                 }
                 if status_coords:
                     rec.update(status_coords)
-                sys_rec["_v2"]["exobiology"].append(sanitize_ananke_payload(rec))
+                sys_rec["_v2"].setdefault("exobiology", []).append(sanitize_ananke_payload(rec))
 
             elif ev_name == "CodexEntry":
-                sys_rec["_v2"]["codex"].append(sanitize_ananke_payload({
+                sys_rec["_v2"].setdefault("codex", []).append(sanitize_ananke_payload({
                     "entryId": ev.get("EntryID"),
                     "name": ev.get("Name"),
                     "category": ev.get("Category"),
@@ -1174,7 +1478,7 @@ class CommunitySyncEngine:
                 }))
 
             elif ev_name in ("ApproachSettlement", "Touchdown"):
-                sys_rec["_v2"]["settlements"].append(sanitize_ananke_payload({
+                sys_rec["_v2"].setdefault("settlements", []).append(sanitize_ananke_payload({
                     "name": ev.get("Name"),
                     "marketId": ev.get("MarketID"),
                     "bodyId": ev.get("BodyID"),
@@ -1184,7 +1488,7 @@ class CommunitySyncEngine:
                 }))
 
             elif ev_name in ("ColonisationConstructionDepot", "ColonisationBeaconDeployed", "ColonisationSystemClaim"):
-                sys_rec["_v2"]["colonisation_depots"].append(sanitize_ananke_payload({
+                sys_rec["_v2"].setdefault("colonisation_depots", []).append(sanitize_ananke_payload({
                     "event": ev_name,
                     "marketId": ev.get("MarketID"),
                     "systemId64": id64,
@@ -1196,7 +1500,7 @@ class CommunitySyncEngine:
                 }))
 
             elif ev_name in ("FSSSignalDiscovered", "NavBeaconScan", "CarrierStats"):
-                sys_rec["_v2"]["signals"].append(sanitize_ananke_payload({
+                sys_rec["_v2"].setdefault("signals", []).append(sanitize_ananke_payload({
                     "event": ev_name,
                     "signalName": ev.get("SignalName"),
                     "signalType": ev.get("SignalType"),
@@ -1206,7 +1510,9 @@ class CommunitySyncEngine:
                 }))
 
             elif ev_name == "CommunityGoal":
-                sys_rec["_v2"]["communityGoals"].extend(sanitize_ananke_payload(ev.get("CurrentGoals") or []))
+                cg_items = sanitize_ananke_payload(ev.get("CurrentGoals") or [])
+                if cg_items:
+                    sys_rec["_v2"].setdefault("communityGoals", []).extend(cg_items)
 
             elif ev_name == "NavRoute" and nav_data:
                 route = nav_data.get("Route") or []
@@ -1219,25 +1525,183 @@ class CommunitySyncEngine:
                     if a_id is not None and b_id is not None:
                         corridors.append({"from_id64": a_id, "to_id64": b_id})
                 if corridors:
-                    sys_rec["_v2"]["corridors"].extend(corridors)
+                    sys_rec["_v2"].setdefault("corridors", []).extend(corridors)
 
+            self._ananke_dirty = True
+            self._ananke_fresh = True
             if len(self._ananke_buffers) >= 25:
                 flush_now = True
 
         if flush_now:
             self._flush_ananke_batches()
 
+    def queue_ananke_places(self, system_id64: int, system_name: str, cmdr: str = "", fid: str = "",
+                            **lists: Any) -> None:
+        """Queue app-known slots, facilities, plans, or app entries (Entries 15, 16, 23) for the next batch."""
+        try:
+            id64 = int(system_id64)
+        except (TypeError, ValueError):
+            return
+        name = str(system_name or "").strip()
+        if not name:
+            return
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.lock:
+            if not self.config.get("ananke_enabled"):
+                return
+            allowed_lists = self._ananke_health.get("lists") or set()
+            allowed_kinds = self._ananke_health.get("appKinds") or set()
+            fid = str(fid or "").strip() or self._fid_for(cmdr)
+            sys_rec = self._ananke_buffers.setdefault((fid, id64), {
+                "id64": id64,
+                "name": name,
+                "_fid": fid,
+                "_v2": {},
+            })
+            if cmdr:
+                sys_rec["_cmdr"] = str(cmdr).strip()
+            for lname in ("slots", "facilities", "plans", "app"):
+                items = lists.get(lname)
+                if not isinstance(items, list) or not items:
+                    continue
+                if allowed_lists and lname not in allowed_lists:
+                    continue
+                cleaned = []
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    if lname == "app" and allowed_kinds and it.get("kind") and it.get("kind") not in allowed_kinds:
+                        continue
+                    entry = dict(it)
+                    if not entry.get("timestamp"):
+                        entry["timestamp"] = now_iso
+                    cleaned.append(sanitize_ananke_payload(entry))
+                if cleaned:
+                    sys_rec.setdefault("_v2", {}).setdefault(lname, []).extend(cleaned)
+            self._ananke_dirty = True
+
+    def _load_ananke_queue(self) -> None:
+        if not self._ananke_queue_path or not os.path.isfile(self._ananke_queue_path):
+            return
+        try:
+            with open(self._ananke_queue_path, "r", encoding="utf-8") as f:
+                for rec in json.load(f).get("systems") or []:
+                    rec["_fid"] = str(rec.get("_fid") or "")
+                    self._ananke_buffers[(rec["_fid"], int(rec["id64"]))] = rec
+                    if rec.get("name"):
+                        known = {"id64": int(rec["id64"]), "name": rec["name"]}
+                        self._ananke_system_records[known["id64"]] = known
+            logger.info("Ananke: loaded %d queued system(s) from disk", len(self._ananke_buffers))
+        except Exception as exc:
+            logger.warning("Ananke: could not read queue file: %s", exc)
+
+    def _save_ananke_queue(self) -> None:
+        if not self._ananke_queue_path:
+            return
+        with self.lock:
+            try:
+                tmp = self._ananke_queue_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"systems": list(self._ananke_buffers.values())}, f, separators=(",", ":"))
+                os.replace(tmp, self._ananke_queue_path)
+                self._ananke_dirty = False
+                self._ananke_saved_ts = time.time()
+                logger.debug("Ananke: saved %d queued system(s)", len(self._ananke_buffers))
+            except Exception as exc:
+                logger.warning("Ananke: could not save queue: %s", exc)
+
+    def _requeue_ananke_systems(self, systems: List[Dict[str, Any]]) -> None:
+        """Put unsent systems back at the front; anything that arrived meanwhile is newer."""
+        with self.lock:
+            newer = self._ananke_buffers
+            merged: Dict[Tuple[str, int], Dict[str, Any]] = {}
+            for rec in systems:
+                sid = (str(rec.get("_fid") or ""), rec.get("id64"))
+                merged[sid] = _merge_system(merged[sid], rec) if sid in merged else rec
+            for sid, rec in newer.items():
+                merged[sid] = _merge_system(merged[sid], rec) if sid in merged else rec
+            self._ananke_buffers = merged
+            self._ananke_dirty = True
+
     def _flush_ananke_batches(self) -> None:
         """Send accumulated Ananke system updates via v2 Super-Ingest (if live) or v1 /api/edmc/batch."""
+        with self._ananke_flush_lock:
+            with self.lock:
+                self._assign_fids()
+                fids = list(dict.fromkeys(fid for fid, _ in self._ananke_buffers))
+            for fid in fids:
+                self._flush_ananke_commander(fid)
+
+    def _fid_for(self, cmdr: Any) -> str:
+        """FID of a commander name, as seen in the journals."""
+        name = str(cmdr or "").strip().lower()
+        if not name:
+            return ""
+        for ctx in list(self.contexts.values()):
+            if str(ctx.get("cmdr") or "").strip().lower() == name and ctx.get("fid"):
+                return str(ctx["fid"])
+        if self.enhanced is not None:
+            for fid, known in list(self.enhanced.cmdr_by_fid.items()):
+                if str(known).strip().lower() == name:
+                    return fid
+        return ""
+
+    def _assign_fids(self) -> None:
+        """Move records queued without a FID to their commander once the name is known."""
+        for key in [k for k in self._ananke_buffers if not k[0]]:
+            fid = self._fid_for(self._ananke_buffers[key].get("_cmdr"))
+            if not fid:
+                continue
+            rec = self._ananke_buffers.pop(key)
+            rec["_fid"] = fid
+            old = self._ananke_buffers.get((fid, key[1]))
+            self._ananke_buffers[(fid, key[1])] = _merge_system(old, rec) if old else rec
+
+    def _flush_ananke_commander(self, fid: str) -> None:
+        now = time.time()
+        if now < self._ananke_next_try or now < self._ananke_blocked.get(fid, 0.0):
+            return
         with self.lock:
             cfg = dict(self.config)
             if not cfg.get("ananke_enabled") or not self._ananke_buffers:
                 return
-            raw_systems = list(self._ananke_buffers.values())
-            self._ananke_buffers = {}
+            raw_systems = [self._ananke_buffers.pop(k) for k in [k for k in self._ananke_buffers if k[0] == fid]]
+        if not raw_systems:
+            return
+        if not fid:
+            # Commander unknown: only the public parts, never the personal lists
+            raw_systems = [_public_parts(r) for r in raw_systems]
+            logger.info("Ananke: %d system(s) without a known commander; sending public parts only", len(raw_systems))
+        cmdr = next((str(r["_cmdr"]) for r in raw_systems if r.get("_cmdr")), "")
+        hide_name = bool(cfg.get("ananke_hide_cmdr"))
 
         api_key = str(cfg.get("ananke_api_key") or "").strip()
+        if not api_key:
+            # Entry 24: no key -> make no request, keep buffer, inform commander
+            self._requeue_ananke_systems(raw_systems)
+            with self.lock:
+                self.stats["last_error"] = "Not connected to the GDR. Paste your key from Atlas, My panel, API key."
+            return
+
+        key_fp = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+        with self.lock:
+            paused = (self._ananke_auth_fp == key_fp)
+        if paused:
+            logger.debug("Ananke upload paused: key was rejected (401); waiting for a new key")
+            self._requeue_ananke_systems(raw_systems)
+            return
+        if self.enhanced is not None and not self.enhanced.check_key_owner(api_key, fid, next(
+                (str(r["_cmdr"]) for r in raw_systems if r.get("_cmdr")), "")):
+            self._requeue_ananke_systems(raw_systems)
+            with self.lock:
+                self.stats["last_error"] = self.enhanced.status.get("last_error") or ""
+            return
         use_v2 = self._probe_ananke_capabilities()
+        with self.lock:
+            health_snap = dict(self._ananke_health)
+        if not health_snap.get("superIngest", True):
+            self._requeue_ananke_systems(raw_systems)
+            return
 
         def _post_ananke(url: str, payload_obj: Any) -> Tuple[bool, int, str]:
             body_bytes = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
@@ -1247,6 +1711,10 @@ class CommunitySyncEngine:
             }
             if api_key:
                 headers["X-Api-Key"] = api_key
+            if fid:
+                headers["X-Commander-FID"] = fid
+            if cmdr and not hide_name:
+                headers["X-Commander-Name"] = urllib.parse.quote(cmdr[:40], safe="")
             req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=15) as resp:
                 resp_text = resp.read().decode("utf-8", errors="ignore").strip()
@@ -1256,14 +1724,24 @@ class CommunitySyncEngine:
                             url, resp.status, req_id, len(body_bytes))
                 return (200 <= resp.status < 300), resp.status, (resp_text or "OK")
 
+        allowed_lists = health_snap.get("lists") or set()
+        allowed_st_lists = health_snap.get("stationLists") or set()
+        allowed_app_kinds = health_snap.get("appKinds") or set()
+        max_batch_sys = int(health_snap.get("batchSystems") or 250)
+        max_batch_entries = int(health_snap.get("batchEntries") or 500)
+        max_batch_bytes = int(health_snap.get("batchBytes") or (8 * 1024 * 1024))
+        max_batch_sys = max(1, min(max_batch_sys, self._ananke_limit.get(fid, {}).get("systems", max_batch_sys)))
+        max_batch_entries = max(1, min(max_batch_entries, self._ananke_limit.get(fid, {}).get("entries", max_batch_entries)))
+
+        # Take what fits in one request; everything else stays queued
+        taken, rest = _split_batch(raw_systems, max_batch_sys, max_batch_entries, max_batch_bytes)
+        if rest:
+            self._requeue_ananke_systems(rest)
+            logger.debug("Ananke: %d system record(s) wait for the next request", len(rest))
+        raw_systems = taken
+
         def _requeue_ananke() -> None:
-            with self.lock:
-                for s in raw_systems:
-                    if len(self._ananke_buffers) >= 100:
-                        break
-                    sid = s.get("id64")
-                    if sid is not None and sid not in self._ananke_buffers:
-                        self._ananke_buffers[sid] = s
+            self._requeue_ananke_systems(raw_systems)
 
         v1_systems: List[Dict[str, Any]] = []
         v2_systems: List[Dict[str, Any]] = []
@@ -1271,15 +1749,30 @@ class CommunitySyncEngine:
             s_copy = dict(s)
             v2_extras = s_copy.pop("_v2", {}) or {}
             sys_cmdr = str(s_copy.pop("_cmdr", "") or "").strip()
+            s_copy.pop("_fid", None)
             # Strip v2-only station field (bartender) for v1 Spansh-style array
             s_v1 = dict(s_copy)
             if s_v1.get("stations"):
                 s_v1["stations"] = [{k: v for k, v in st.items() if k != "bartender"} for st in s_v1["stations"]]
             v1_systems.append(sanitize_ananke_payload(s_v1))
             s_v2 = dict(s_copy)
+            if s_v2.get("stations") and allowed_st_lists:
+                filtered_st = []
+                for st in s_v2["stations"]:
+                    st_c = dict(st)
+                    for st_lk in ("market", "outfitting", "shipyard", "bartender"):
+                        if st_lk in st_c and st_lk not in allowed_st_lists:
+                            st_c.pop(st_lk, None)
+                    filtered_st.append(st_c)
+                s_v2["stations"] = filtered_st
             for k, v in v2_extras.items():
-                if v:
-                    s_v2[k] = v
+                if not v or (allowed_lists and k not in allowed_lists):
+                    continue
+                items_list = list(v) if isinstance(v, list) else v
+                if k == "app" and isinstance(items_list, list) and allowed_app_kinds:
+                    items_list = [e for e in items_list if isinstance(e, dict) and e.get("kind") in allowed_app_kinds]
+                if items_list:
+                    s_v2[k] = items_list
             if sys_cmdr and not cfg.get("ananke_hide_cmdr"):
                 s_v2["cmdr"] = sys_cmdr
                 logger.debug("Ananke v2: attaching cmdr to system %s", s_v2.get("name"))
@@ -1295,6 +1788,8 @@ class CommunitySyncEngine:
                     "sent_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "systems": v2_systems,
                 }
+                if cmdr and not hide_name:
+                    envelope["cmdr"] = cmdr
                 try:
                     ok, status, detail = _post_ananke(ANANKE_V2_INGEST_URL, envelope)
                     proto = "v2-super-ingest"
@@ -1302,11 +1797,11 @@ class CommunitySyncEngine:
                     code = exc.code
                     logger.info("Ananke v2 HTTP %d X-Request-Id=%s",
                                 code, (exc.headers.get("X-Request-Id") if exc.headers else None) or "-")
-                    try:
-                        exc.close()
-                    except Exception:
-                        pass
                     if code in (404, 405):
+                        try:
+                            exc.close()
+                        except Exception:
+                            pass
                         logger.info("Ananke v2 returned HTTP %d; falling back to /api/edmc/batch", code)
                         with self.lock:
                             self._ananke_v2_supported = False
@@ -1325,8 +1820,13 @@ class CommunitySyncEngine:
                     self.stats["ananke_sent"] += len(raw_systems)
                     self.stats["ananke_protocol"] = proto
                     self.stats["last_upload_ts"] = time.time()
-                    self.stats["last_error"] = ""
+                    if not any(until > time.time() for until in self._ananke_blocked.values()):
+                        self.stats["last_error"] = ""  # keep the warning while a commander is held
+                    self._ananke_limit.pop(fid, None)
+                    self._ananke_dirty = True
                 self._record_log("Ananke", f"{proto} ({len(raw_systems)} sys)", True, status, detail[:160])
+            else:
+                _requeue_ananke()
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
@@ -1338,13 +1838,49 @@ class CommunitySyncEngine:
                     exc.close()
                 except Exception:
                     pass
-            if exc.code in (429, 500, 502, 503, 504):
+            if exc.code in (400, 413):
+                entries = sum(len(v) for r in raw_systems for v in (r.get("_v2") or {}).values())
+                if len(raw_systems) > 1:
+                    self._ananke_limit.setdefault(fid, {})["systems"] = len(raw_systems) // 2
+                    _requeue_ananke()
+                elif entries > 1:
+                    self._ananke_limit.setdefault(fid, {})["entries"] = entries // 2
+                    _requeue_ananke()
+                else:
+                    self._ananke_limit.pop(fid, None)
+                    self._ananke_dirty = True
+                    logger.warning("Ananke: HTTP %d for a single record; dropping system %s",
+                                   exc.code, raw_systems[0].get("id64") if raw_systems else "?")
+            elif exc.code == 403:
+                # Hold this commander only; the others carry on
                 _requeue_ananke()
+                self._ananke_blocked[fid] = time.time() + 600.0
+            else:
+                _requeue_ananke()
+                if exc.code != 401:
+                    wait = 60.0
+                    try:
+                        wait = float((exc.headers or {}).get("Retry-After") or 60)
+                    except (TypeError, ValueError):
+                        pass
+                    self._ananke_next_try = time.time() + max(1.0, min(900.0, wait))
+            if exc.code == 401:
+                with self.lock:
+                    self._ananke_auth_fp = key_fp
+                    self._ananke_auth_until = float("inf")
+                    self.stats["last_error"] = "Not connected to the GDR. Paste your key from Atlas, My panel, API key."
+                logger.warning("Ananke ingest 401: pausing uploads until the key changes; batch kept")
+                self._record_log("Ananke", "ingest", False, 401,
+                                 "Not connected to the GDR. Paste your key from Atlas, My panel, API key.")
+                return
             logger.warning("Ananke ingest HTTP %d X-Request-Id=%s: %s", exc.code,
                            (exc.headers.get("X-Request-Id") if exc.headers else None) or "-",
                            err_body or exc.reason)
             with self.lock:
                 self.stats["last_error"] = f"Ananke: HTTP {exc.code}"
+                if exc.code == 403 and "notLinked" in err_body:
+                    self.stats["last_error"] = NOT_MATCHED if hide_name else (
+                        "GDN: link this commander on Atlas > Commander Manager.")
             self._record_log("Ananke", "ingest", False, exc.code, err_body or str(exc.reason))
         except Exception as exc:
             _requeue_ananke()

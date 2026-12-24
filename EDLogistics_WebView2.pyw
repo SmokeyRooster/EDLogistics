@@ -4137,7 +4137,12 @@ HTML_UI = r"""<!DOCTYPE html>
           <input type="checkbox" id="setup-ananke-hide-cmdr" />
           <span>Don't send my commander name</span>
         </label>
-        <span class="card-sub" style="padding-left:36px;">By default your commander name is sent with Ananke / Atlas uploads (credited as a contributor). Tick this to upload without it.</span>
+        <span class="card-sub" style="padding-left:36px;">By default your commander name is sent with Ananke / Atlas uploads. Tick this to leave it out of the upload headers and system updates. This does not make uploads anonymous: your key identifies you, and GDN Uplink journal lines are sent as the game wrote them, including your name. Whether you appear in Contributors is set in Atlas.</span>
+        <label style="display:flex;align-items:center;gap:6px;font-weight:normal;margin:0;">
+          <input type="checkbox" id="setup-enhanced-enabled" />
+          <span>Enable GDN Uplink</span>
+        </label>
+        <span class="card-sub" style="padding-left:20px;">GDN Uplink (on once you have a key): sends every journal line live to the Galtean Data Repository, including chat messages, using your own Atlas key. Each commander is sent separately and must be linked to your key on Atlas > Commander Manager. Unsent events are kept on disk.</span>
         <label style="display:flex;align-items:center;gap:6px;font-weight:normal;margin:0;">
           <input type="checkbox" id="setup-heartbeat-enabled" checked />
           <span>Send online heartbeat to Ananke</span>
@@ -5145,11 +5150,15 @@ HTML_UI = r"""<!DOCTYPE html>
       const err = String(st.last_error || "").trim();
       el.textContent = "";
       const summary = document.createElement("span");
+      const enh = (st.enhanced && typeof st.enhanced === "object") ? st.enhanced : null;
+      const enhStr = enh
+        ? ` | GDN Uplink: ${enh.state === "off" && enh.has_key ? "off, enable it in Setup" : (enh.state || "off")} (${Number(enh.sent || 0)} sent, ${Number(enh.held || 0)} held)`
+        : "";
       if (eddn === 0 && edsm === 0 && ananke === 0 && !ts) {
-        summary.textContent = "No uploads yet in this session";
+        summary.textContent = `No uploads yet in this session${enhStr}`;
       } else {
         const lastStr = ts ? new Date(ts * 1000).toLocaleTimeString() : "—";
-        summary.textContent = `EDDN: ${eddn} sent | EDSM: ${edsm} sent | Ananke: ${ananke} sent (${anankeProto}) | Last upload: ${lastStr}`;
+        summary.textContent = `EDDN: ${eddn} sent | EDSM: ${edsm} sent | Ananke: ${ananke} sent (${anankeProto}) | Last upload: ${lastStr}${enhStr}`;
       }
       el.appendChild(summary);
       if (err) {
@@ -8407,6 +8416,7 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById("setup-ananke-enabled").checked = Boolean(commSync.ananke_enabled);
       document.getElementById("setup-ananke-hide-cmdr").checked = Boolean(commSync.ananke_hide_cmdr);
       document.getElementById("setup-heartbeat-enabled").checked = commSync.heartbeat_enabled !== false;
+      document.getElementById("setup-enhanced-enabled").checked = commSync.enhanced_enabled !== false;
       document.getElementById("setup-eddn-anon").checked = Boolean(commSync.eddn_anonymize_cmdr);
       document.getElementById("setup-eddn-test").checked = Boolean(commSync.eddn_test_mode);
       const commBox = document.getElementById("setup-comm-cmdr-keys");
@@ -8498,6 +8508,8 @@ HTML_UI = r"""<!DOCTYPE html>
           ananke_enabled: Boolean(document.getElementById("setup-ananke-enabled")?.checked),
           ananke_hide_cmdr: Boolean(document.getElementById("setup-ananke-hide-cmdr")?.checked),
           heartbeat_enabled: document.getElementById("setup-heartbeat-enabled")?.checked !== false,
+          // Left unset without a key, so it switches on by itself once one is pasted
+          enhanced_enabled: !document.getElementById("setup-enhanced-enabled")?.checked ? false : (anankeKey ? true : undefined),
           eddn_anonymize_cmdr: Boolean(document.getElementById("setup-eddn-anon")?.checked),
           eddn_test_mode: Boolean(document.getElementById("setup-eddn-test")?.checked),
           edsm_keys: edsmKeys,
@@ -16108,6 +16120,8 @@ class WebView2Api:
         if CommunitySyncEngine is not None:
             _cs_cfg = dict(self.user_config.get("community_sync") or {})
             _cs_cfg["ananke_api_key"] = str(self.user_config.get("ananke_api_key") or "").strip()
+            _cs_cfg["enhanced_queue_path"] = os.path.join(DATA_DIR, "enhanced_queue.json")
+            _cs_cfg["journal_dirs"] = list(self.user_config.get("journal_dirs") or [])
             self._community_sync = CommunitySyncEngine(
                 app_version=APP_VERSION,
                 config=_cs_cfg,
@@ -17457,11 +17471,20 @@ class WebView2Api:
 
     def _fallback_poll_loop(self):
         seeded_cargo_dirs = set()
+        latest_logs = {}  # folder -> (listed at, files)
+        nav_polled = 0.0
         while not self._stop_event.is_set():
             for folder in self._get_journal_dirs():
                 try:
-                    logs = get_sorted_journal_logs(folder)
+                    # The file list is refreshed every 2 s, the newest file is read twice a second
+                    listed, logs = latest_logs.get(folder, (0.0, []))
+                    if time.time() - listed >= 2.0:
+                        logs = get_sorted_journal_logs(folder)
+                        latest_logs[folder] = (time.time(), logs)
                     if logs:
+                        # Lines written to the previous file just before a new one began
+                        if len(logs) > 1 and os.path.join(folder, logs[-2]) in self._file_offsets:
+                            self._tail_journal_file(os.path.join(folder, logs[-2]), folder)
                         self._tail_journal_file(os.path.join(folder, logs[-1]), folder)
                     if folder not in seeded_cargo_dirs and getattr(self, "_rc_sync_engine", None) is not None:
                         seeded_cargo_dirs.add(folder)
@@ -17475,12 +17498,13 @@ class WebView2Api:
                                 logger.debug("Initial Cargo.json RC sync skipped in %s: %s", folder, c_exc)
                 except Exception as exc:
                     logger.debug("Fallback poll error in %s: %s", folder, exc)
-            if getattr(self, "_nav_manager", None) is not None:
+            if getattr(self, "_nav_manager", None) is not None and time.time() - nav_polled >= 2.0:
+                nav_polled = time.time()
                 try:
                     self._nav_manager.poll_active_cmdr_files()
                 except Exception as exc:
                     logger.debug("NavigationManager companion poll error: %s", exc)
-            self._stop_event.wait(2.0)
+            self._stop_event.wait(0.5)
 
     def _tail_journal_file(self, path, folder, suppress_chime=False):
         if not os.path.isfile(path):
@@ -17529,7 +17553,7 @@ class WebView2Api:
                     if getattr(self, "_community_sync", None) is not None:
                         try:
                             self._community_sync.on_journal_event(
-                                ev, journal_dir=folder, is_live=not suppress_chime
+                                ev, journal_dir=folder, is_live=not suppress_chime, journal_path=path
                             )
                         except Exception as exc:
                             logger.debug("CommunitySync event error in %s: %s", path, exc)
@@ -18565,7 +18589,9 @@ class WebView2Api:
         with self.lock:
             key = str(self.user_config.get("ananke_api_key") or "").strip()
         if key:
-            headers["Authorization"] = key if key.lower().startswith("bearer ") else f"Bearer {key}"
+            raw_key = key[7:].strip() if key.lower().startswith("bearer ") else key
+            headers["X-Api-Key"] = raw_key
+            headers["Authorization"] = f"Bearer {raw_key}"
         return headers
 
     def _get_ravencolonial_auth(self):
@@ -18780,14 +18806,19 @@ class WebView2Api:
         rc_sync=None,
     ):
         new_dirs = []
+        key_is_new = False
         with self.lock:
             self.user_config["journal_dirs"] = [str(d).strip() for d in (journal_dirs or []) if str(d).strip()]
             self.user_config["custom_carrier_names"] = dict(custom_carrier_names or {})
             if ananke_api_key is not None:
-                self.user_config["ananke_api_key"] = str(ananke_api_key).strip()
+                new_key = str(ananke_api_key).strip()
+                key_is_new = bool(new_key) and new_key != str(self.user_config.get("ananke_api_key") or "").strip()
+                self.user_config["ananke_api_key"] = new_key
                 if getattr(self, "_community_sync", None) is not None:
                     _cs_cfg = dict(self.user_config.get("community_sync") or {})
                     _cs_cfg["ananke_api_key"] = self.user_config["ananke_api_key"]
+                    _cs_cfg["enhanced_queue_path"] = os.path.join(DATA_DIR, "enhanced_queue.json")
+                    _cs_cfg["journal_dirs"] = list(self.user_config.get("journal_dirs") or [])
                     self._community_sync.update_config(_cs_cfg)
                 if getattr(self, "_group_op", None) is not None:
                     self._group_op.set_api_key(self.user_config["ananke_api_key"])
@@ -18806,6 +18837,9 @@ class WebView2Api:
                         e["ship"] = _map_ship_label_to_cmdr(e.get("ship", ""), rc_cmdrs)
                 self.user_config.setdefault("logistics", {})["manifest_entries"] = self.manifest_entries
             self._save_user_config()
+            if key_is_new:
+                logger.info("New Atlas key: reading the current journals again for the GDN Uplink")
+                threading.Thread(target=self.rescan_journals, daemon=True).start()
             if not hasattr(self, "_watched_dirs"):
                 self._watched_dirs = set()
             for folder in self._get_journal_dirs():
@@ -20136,6 +20170,8 @@ class WebView2Api:
             if self._community_sync is not None:
                 runtime_cfg = dict(cleaned)
                 runtime_cfg["ananke_api_key"] = str(self.user_config.get("ananke_api_key") or "").strip()
+                runtime_cfg["enhanced_queue_path"] = os.path.join(DATA_DIR, "enhanced_queue.json")
+                runtime_cfg["journal_dirs"] = list(self.user_config.get("journal_dirs") or [])
                 self._community_sync.update_config(runtime_cfg)
         return {"ok": True}
 
@@ -20150,6 +20186,12 @@ class WebView2Api:
             status = self._community_sync.get_status()
             return {"ok": True, **status}
         return {"ok": True}
+
+    def get_enhanced_places(self, system_id64=None, since=None):
+        """Read back slots, facilities, plans, and app entries from GET /api/enhanced/places."""
+        if getattr(self, "_community_sync", None) is not None:
+            return self._community_sync.get_enhanced_places(system_id64=system_id64, since=since)
+        return {"ok": False, "error": "Sync module unavailable."}
 
     def nav_get_state(self):
         if not self._nav_manager:
@@ -21377,10 +21419,12 @@ class WebView2Api:
                     err_msg = "Ananke route solver is busy. Please wait a moment and retry."
                 elif exc.code == 429:
                     retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                    if not err_msg:
-                        err_msg = "Ananke rate limit exceeded."
-                    if retry_after and "retry" not in err_msg.lower():
-                        err_msg = f"{err_msg} (retry in {retry_after}s)"
+                    # Route requests are throttled by the web server (a few per minute); not an account lock.
+                    err_msg = "Route requests are limited to a few a minute."
+                    if retry_after:
+                        err_msg = f"{err_msg} Retry in {retry_after}s."
+                    else:
+                        err_msg = f"{err_msg} Please wait a moment and retry."
                 elif not err_msg:
                     err_msg = f"HTTP {exc.code}"
                 logger.warning("calculate_galtea_route: HTTP %s: %s", exc.code, err_msg)

@@ -5,6 +5,8 @@ carrier_timers.json
 navigation_state.json
 navigation_bodies_cache.json
 station_market_cache.json
+enhanced_queue.json
+ananke_batch_queue.json
 window_geometry.json
 logs/
 *.log
