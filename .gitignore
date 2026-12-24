@@ -36,6 +36,7 @@ Manifest Generator/
 Moodsy Logs/
 Update Docs/
 scripts/
+tests/
 *.csv
 *.skill
 API.md
