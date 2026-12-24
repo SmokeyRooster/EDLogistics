@@ -1,4 +1,9 @@
-"""SrvSurvey-compatible Raven Colonial Live Sync engine for EDLogistics."""
+"""SrvSurvey-compatible Raven Colonial Live Sync engine for EDLogistics.
+
+Attribution: Raven Colonial live sync protocol, cargo/contribution sync logic, and
+API compatibility are derived from SrvSurvey by njthomson and contributors
+(https://github.com/njthomson/SrvSurvey).
+"""
 
 from __future__ import annotations
 

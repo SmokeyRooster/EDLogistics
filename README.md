@@ -103,3 +103,11 @@ A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with M
 - Logs are written to `logs\webview2_dashboard.log` next to `EDLogistics.exe` (or in `%LOCALAPPDATA%\EDLogistics\logs\` if the app folder is read-only), with automatic log rotation.
 - Use **`☰ → Open Log Folder`** or **`☰ → Export Diagnostics...`** when reporting an issue (exported diagnostics automatically redact your Ananke API key, Raven Colonial API key, Discord User ID, and Group Op URL/code).
 - *Privacy Note*: Log files may contain local Windows folder paths (including your Windows username). Review or redact paths before sharing logs publicly.
+
+---
+
+## Credits & Acknowledgements
+
+- **SrvSurvey** ([njthomson/SrvSurvey](https://github.com/njthomson/SrvSurvey)) — Created by **njthomson** and SrvSurvey contributors. EDLogistics' Raven Colonial Live Sync (`ravencolonial_sync.py`), Fleet Carrier cargo/contribution sync behavior, and colonization cost/protocol compatibility are based on SrvSurvey's open-source implementation and design.
+- **Project Galtea / Ananke / Atlas / GDR** — For Fleet Carrier & colonization routing, Galtean Dispatch, Group Op, and Galtean Data Repository (GDN Uplink) APIs.
+- **Raven Colonial** — For colonization project tracking and build coordination APIs.
