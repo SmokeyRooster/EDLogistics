@@ -269,11 +269,21 @@ Remove-Item -Path $stageBase -Recurse -Force -ErrorAction SilentlyContinue
     with open(script_path, "w", encoding="utf-8") as f:
         f.write(ps_script)
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     logger.info("Launching detached updater swapper for PID %d", target_pid)
+    try:
+        import ctypes
+
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    except Exception as exc:
+        logger.warning("Could not reset the DLL search path for the updater swapper: %s", exc)
     subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
         creationflags=flags,
         close_fds=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=tempfile.gettempdir(),
     )
     return {"ok": True, "script_path": script_path}
