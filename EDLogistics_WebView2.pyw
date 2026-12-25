@@ -109,7 +109,7 @@ except ImportError:
     webview = None
 
 APP_TITLE = "EDLogistics (WebView2)"
-APP_VERSION = "2.5.3"
+APP_VERSION = "2.5.4"
 RAVEN_COLONIAL_API_BASE = "https://ravencolonial.net"
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -4142,7 +4142,7 @@ HTML_UI = r"""<!DOCTYPE html>
           <input type="checkbox" id="setup-enhanced-enabled" />
           <span>Enable GDN Uplink</span>
         </label>
-        <span class="card-sub" style="padding-left:20px;">GDN Uplink (on once you have a key): sends every journal line live to the Galtean Data Repository, including chat messages, using your own Atlas key. Each commander is sent separately and must be linked to your key on Atlas > Commander Manager. Unsent events are kept on disk.</span>
+        <span class="card-sub" style="padding-left:20px;">GDN Uplink (on once you have a key): sends every journal line live to the Galtean Data Repository, including chat messages, and your ship status (Status.json) while you play, using your own Atlas key. Each commander is sent separately and must be linked to your key on Atlas > Commander Manager. Unsent events are kept on disk.</span>
         <label style="display:flex;align-items:center;gap:6px;font-weight:normal;margin:0;">
           <input type="checkbox" id="setup-heartbeat-enabled" checked />
           <span>Send online heartbeat to Ananke</span>
@@ -4165,6 +4165,15 @@ HTML_UI = r"""<!DOCTYPE html>
       <div id="setup-comm-cmdr-keys" style="display:flex;flex-direction:column;gap:6px;margin-bottom:6px;"></div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
         <button type="button" class="btn btn-sm" onclick="addCommCmdrRow('', '', false)">+ Add CMDR</button>
+      </div>
+    </div>
+    <div class="modal-field" style="border-top:1px solid var(--border);padding-top:10px;margin-top:6px;">
+      <label>Plugins</label>
+      <span class="card-sub">A plugin is a program made by someone else. It can read your files, including your API keys, and use the network. Only switch on plugins from people you trust.</span>
+      <div id="setup-plugin-list" style="display:flex;flex-direction:column;gap:6px;margin:8px 0;"></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" onclick="window.pywebview.api.open_plugins_folder()">Open Plugins Folder</button>
+        <button type="button" class="btn btn-sm" onclick="refreshPlugins()">Refresh</button>
       </div>
     </div>
     <div class="modal-actions">
@@ -8388,6 +8397,37 @@ HTML_UI = r"""<!DOCTYPE html>
     statusEl.textContent = `Verified ${okCount}/${rows.length} key(s).`;
   }
 
+  async function refreshPlugins() {
+    const box = document.getElementById("setup-plugin-list");
+    if (!box || !window.pywebview?.api?.get_plugins) return;
+    const res = await window.pywebview.api.get_plugins();
+    box.textContent = "";
+    const list = res?.plugins || [];
+    if (!list.length) {
+      const none = document.createElement("span");
+      none.className = "card-sub";
+      none.textContent = "No plugins installed.";
+      box.appendChild(none);
+      return;
+    }
+    list.forEach(p => {
+      const row = document.createElement("label");
+      row.style.cssText = "display:flex;align-items:flex-start;gap:6px;font-weight:normal;margin:0;";
+      const tick = document.createElement("input");
+      tick.type = "checkbox";
+      tick.checked = Boolean(p.enabled);
+      tick.addEventListener("change", async () => {
+        await window.pywebview.api.set_plugin_enabled(p.id, tick.checked);
+        setTimeout(refreshPlugins, 800);
+      });
+      const text = document.createElement("span");
+      text.textContent = [p.name, p.version, p.author ? "by " + p.author : ""].filter(Boolean).join(" ")
+        + (p.description ? " - " + p.description : "") + (p.error ? " (" + p.error + ")" : "");
+      row.append(tick, text);
+      box.appendChild(row);
+    });
+  }
+
   async function openSetupModal() {
     const container = document.getElementById("setup-carrier-rows");
     container.innerHTML = "";
@@ -8422,6 +8462,7 @@ HTML_UI = r"""<!DOCTYPE html>
       const commBox = document.getElementById("setup-comm-cmdr-keys");
       if (commBox) commBox.innerHTML = "";
       await loadJournalCommandersForSetup();
+      refreshPlugins();
       const edsmKeys = commSync.edsm_keys || {};
       const allCommCmdrs = Object.keys(edsmKeys);
       allCommCmdrs.forEach(c => {
@@ -16169,6 +16210,17 @@ class WebView2Api:
             self._heartbeat.start()
         else:
             self._heartbeat = None
+        try:
+            from plugin_manager import PluginManager
+            self._plugins = PluginManager(
+                APP_VERSION,
+                os.path.join(DATA_DIR, "plugins"),
+                (self.user_config.get("plugins") or {}).get("enabled") or [],
+            )
+            self._plugins.start()
+        except Exception as exc:
+            logger.warning("Plugins are not available: %s", exc)
+            self._plugins = None
         self._load_chime_settings()
         self._load_state()
         self._backfill_carrier_last_systems()
@@ -17543,6 +17595,17 @@ class WebView2Api:
                         self._process_event(ev, folder, suppress_chime=suppress_chime)
                     except Exception as exc:
                         logger.debug("Process event error in %s: %s", path, exc)
+                    if getattr(self, "_plugins", None) is not None:
+                        try:
+                            with self.lock:
+                                pst = self._colonise_state_by_dir.get(folder) or {}
+                                plugin_cmdr = str(pst.get("cmdr") or "").strip()
+                            self._plugins.journal_entry(ev, {
+                                "commander": plugin_cmdr, "journal_path": path,
+                                "journal_dir": folder, "is_live": not suppress_chime,
+                            })
+                        except Exception as exc:
+                            logger.debug("Plugin event error in %s: %s", path, exc)
                     if getattr(self, "_rc_sync_engine", None) is not None:
                         try:
                             self._rc_sync_engine.on_journal_event(
@@ -18096,8 +18159,15 @@ class WebView2Api:
                 if event_name == "MarketBuy":
                     if cur_trip is not None:
                         swapped = self._maybe_swap_manifest_commanders(cur_trip, ck, event_cmdr, pickup_qty=count)
-                        picked = self._apply_pickup_qty(cur_trip, ck, count, "MarketBuy", cmdr_name=event_cmdr)
-                        changed = bool(swapped or picked)
+                        if self._has_pickup_mismatch(cur_trip, ck, count, cmdr_name=event_cmdr):
+                            recalced = self._recalculate_manifests_for_pickups(
+                                add_pickup=(event_cmdr, ck, count),
+                                reason=f"MarketBuy {ck} x{count} ({event_cmdr or 'unknown'})",
+                            )
+                            changed = bool(swapped or recalced)
+                        else:
+                            picked = self._apply_pickup_qty(cur_trip, ck, count, "MarketBuy", cmdr_name=event_cmdr)
+                            changed = bool(swapped or picked)
                         logger.debug("MarketBuy %s x%d (cmdr=%s, trip=%s, swapped=%s, changed=%s)", ck, count, event_cmdr, cur_trip, swapped, changed)
                 elif event_name == "MarketSell":
                     log_cfg = self.user_config.setdefault("logistics", {})
@@ -18502,10 +18572,13 @@ class WebView2Api:
         with self.lock:
             rc_cmdrs = self._get_rc_api_commanders()
             if rc_cmdrs and self.manifest_entries:
+                rc_canon = {str(c).strip().lower(): str(c).strip() for c in rc_cmdrs if str(c).strip()}
                 remapped = False
                 for e in self.manifest_entries:
                     if not e.get("is_trip"):
-                        new_ship = _map_ship_label_to_cmdr(e.get("ship", ""), rc_cmdrs)
+                        cur_ship = str(e.get("ship") or "").strip()
+                        new_ship = _map_ship_label_to_cmdr(cur_ship, rc_cmdrs)
+                        new_ship = rc_canon.get(new_ship.lower(), new_ship)
                         if new_ship != e.get("ship", ""):
                             e["ship"] = new_ship
                             remapped = True
@@ -18515,6 +18588,23 @@ class WebView2Api:
             if self._sync_cargo_onboard():
                 self.user_config.setdefault("logistics", {})["manifest_entries"] = self.manifest_entries
                 self._save_user_config()
+            # Self-heal if an older saved manifest has a commander assigned to >1 station on cur_trip
+            cur_t = self._current_trip_num()
+            if cur_t is not None and self.manifest_entries:
+                stations_by_ship = {}
+                has_unpicked_multi = set()
+                for e in self.manifest_entries:
+                    if not e.get("is_trip") and e.get("trip_num") == cur_t and not e.get("delivered"):
+                        sl = str(e.get("ship") or "").strip().lower()
+                        st_n = str(e.get("station") or "").strip().lower()
+                        if sl and st_n:
+                            stations_by_ship.setdefault(sl, set()).add(st_n)
+                            if int(e.get("picked_up_qty", 0) or 0) == 0:
+                                has_unpicked_multi.add(sl)
+                if any(len(sts) > 1 and sl in has_unpicked_multi for sl, sts in stations_by_ship.items()):
+                    if self._recalculate_manifests_for_pickups(reason="fix multi-station commander"):
+                        self.user_config.setdefault("logistics", {})["manifest_entries"] = self.manifest_entries
+                        self._save_user_config()
             entries = [dict(e) for e in self.manifest_entries]
             status = self.manifest_status
             log_cfg = self.user_config.get("logistics") or {}
@@ -21644,6 +21734,31 @@ class WebView2Api:
                 self._tail_journal_file(latest, folder, suppress_chime=True)
         return self.get_carriers()
 
+    def get_plugins(self):
+        if getattr(self, "_plugins", None) is None:
+            return {"ok": False, "plugins": []}
+        return {"ok": True, "plugins": self._plugins.list_plugins()}
+
+    def set_plugin_enabled(self, plugin_id="", enabled=False):
+        if getattr(self, "_plugins", None) is None:
+            return {"ok": False}
+        self._plugins.set_enabled(str(plugin_id or ""), bool(enabled))
+        with self.lock:
+            self.user_config.setdefault("plugins", {})["enabled"] = sorted(self._plugins.enabled)
+        self._save_user_config()
+        logger.info("Plugin %s %s", plugin_id, "enabled" if enabled else "disabled")
+        return {"ok": True}
+
+    def open_plugins_folder(self):
+        if getattr(self, "_plugins", None) is None:
+            return False
+        try:
+            os.startfile(self._plugins.plugins_dir)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to open plugins folder: %s", exc)
+            return False
+
     def open_log_folder(self):
         try:
             os.startfile(LOG_DIR)
@@ -22039,6 +22154,181 @@ class WebView2Api:
             )
         return changed
 
+    def _has_pickup_mismatch(self, cur_trip: int, ck: str, qty: int, cmdr_name: str = "") -> bool:
+        """Return True if ck is needed by the manifest but doesn't fit cleanly into cur_trip for cmdr_name."""
+        if cur_trip is None or not ck or int(qty or 0) <= 0 or not self.manifest_entries:
+            return False
+        total_needed = 0
+        for e in self.manifest_entries:
+            if not e.get("is_trip") and not e.get("delivered") and _norm_comm(e.get("commodity", "")) == ck:
+                total_needed += max(0, int(e.get("qty", 0) or 0) - int(e.get("delivered_qty", 0) or 0))
+        if total_needed <= 0:
+            return False
+        cmdr_l = str(cmdr_name or "").strip().lower()
+        cur_rows = [
+            e for e in self.manifest_entries
+            if not e.get("is_trip")
+            and e.get("trip_num") == cur_trip
+            and not e.get("delivered")
+            and _norm_comm(e.get("commodity", "")) == ck
+        ]
+        if not cur_rows:
+            return True
+        if cmdr_l:
+            own_rows = [e for e in cur_rows if str(e.get("ship") or "").strip().lower() == cmdr_l]
+            rc_cmdrs_l = {str(c).strip().lower() for c in (self._get_rc_api_commanders() or []) if str(c).strip()}
+            if own_rows:
+                avail = sum(max(0, int(e.get("qty", 0) or 0) - int(e.get("picked_up_qty", 0) or 0)) for e in own_rows)
+                return int(qty) > avail
+            if cmdr_l in rc_cmdrs_l or any(str(e.get("ship") or "").strip().lower() in rc_cmdrs_l for e in cur_rows):
+                return True
+        avail_all = sum(max(0, int(e.get("qty", 0) or 0) - int(e.get("picked_up_qty", 0) or 0)) for e in cur_rows)
+        return int(qty) > avail_all
+
+    def _recalculate_manifests_for_pickups(
+        self,
+        add_pickup: tuple | None = None,
+        absolute_onboard_by_cmdr: dict | None = None,
+        cmdr_display: dict | None = None,
+        reason: str = "",
+    ) -> bool:
+        """Recalculate remaining manifests from scratch while locking in what commanders have picked up."""
+        if not self.manifest_entries:
+            return False
+        cur_trip = self._current_trip_num()
+        if cur_trip is None:
+            return False
+
+        logistics = self.user_config.setdefault("logistics", {})
+        stations = list(logistics.get("stations") or [])
+        ship_count = max(1, min(16, int(logistics.get("ship_count", 1) or 1)))
+        ship_caps = list(logistics.get("ship_capacities") or [1320] * ship_count)[:ship_count]
+        while len(ship_caps) < ship_count:
+            ship_caps.append(1320)
+        rc_cmdrs = self._get_rc_api_commanders()
+
+        total_undelivered = {}
+        station_by_ck = {}
+        display_by_ck = {}
+        for e in self.manifest_entries:
+            if e.get("is_trip"):
+                continue
+            ck = _norm_comm(e.get("commodity", ""))
+            if not ck:
+                continue
+            if ck not in display_by_ck and e.get("commodity"):
+                display_by_ck[ck] = str(e.get("commodity"))
+            if ck not in station_by_ck and e.get("station"):
+                station_by_ck[ck] = str(e.get("station"))
+            if e.get("delivered"):
+                continue
+            rem_e = max(0, int(e.get("qty", 0) or 0) - int(e.get("delivered_qty", 0) or 0))
+            if rem_e > 0:
+                total_undelivered[ck] = total_undelivered.get(ck, 0) + rem_e
+
+        if not total_undelivered:
+            return False
+
+        delivered_cur_rows = []
+        picked_by_key = {}  # (ship_l, ck) -> {"ship": disp_ship, "picked": int}
+        rc_canon = {str(c).strip().lower(): str(c).strip() for c in (rc_cmdrs or []) if str(c).strip()}
+        for e in self.manifest_entries:
+            if e.get("is_trip") or e.get("trip_num") != cur_trip:
+                continue
+            if e.get("delivered") or int(e.get("delivered_qty", 0) or 0) > 0:
+                delivered_cur_rows.append(dict(e))
+                continue
+            if absolute_onboard_by_cmdr is None:
+                ck = _norm_comm(e.get("commodity", ""))
+                p_qty = int(e.get("picked_up_qty", 0) or 0)
+                if ck and p_qty > 0 and ck in total_undelivered:
+                    ship_disp = str(e.get("ship") or "").strip() or "Ship 1"
+                    ship_disp = rc_canon.get(ship_disp.lower(), ship_disp)
+                    k = (ship_disp.lower(), ck)
+                    cur_ent = picked_by_key.setdefault(k, {"ship": ship_disp, "picked": 0})
+                    cur_ent["picked"] += p_qty
+
+        if absolute_onboard_by_cmdr is not None:
+            disp_map = cmdr_display or {}
+            for cmdr_l, cmap in absolute_onboard_by_cmdr.items():
+                ship_disp = rc_canon.get(cmdr_l) or disp_map.get(cmdr_l) or cmdr_l
+                for ck, c_qty in (cmap or {}).items():
+                    if c_qty > 0 and ck in total_undelivered:
+                        picked_by_key[(ship_disp.lower(), ck)] = {"ship": ship_disp, "picked": int(c_qty)}
+        elif add_pickup is not None:
+            p_cmdr, p_ck, p_cnt = add_pickup
+            if p_ck in total_undelivered and int(p_cnt or 0) > 0:
+                raw_ship = str(p_cmdr or "").strip() or "Ship 1"
+                ship_disp = rc_canon.get(raw_ship.lower(), raw_ship)
+                k = (ship_disp.lower(), p_ck)
+                cur_ent = picked_by_key.setdefault(k, {"ship": ship_disp, "picked": 0})
+                cur_ent["picked"] += int(p_cnt)
+
+        remaining_needed = dict(total_undelivered)
+        locked_rows = list(delivered_cur_rows)
+        for (_, ck), info in picked_by_key.items():
+            p_qty = int(info["picked"] or 0)
+            if p_qty <= 0:
+                continue
+            need = remaining_needed.get(ck, 0)
+            if need <= 0:
+                continue
+            alloc = min(p_qty, need)
+            remaining_needed[ck] = need - alloc
+            disp_default, _, _ = COLONIZATION_COMMODITIES.get(
+                ck, (display_by_ck.get(ck) or ck.replace("_", " ").title(), "", "orbital")
+            )
+            locked_rows.append({
+                "is_trip": False,
+                "trip_num": cur_trip,
+                "ship": info["ship"],
+                "station": station_by_ck.get(ck, ""),
+                "commodity": display_by_ck.get(ck) or disp_default,
+                "qty": alloc,
+                "picked_up_qty": p_qty,
+                "picked_up": bool(p_qty >= alloc and alloc > 0),
+                "delivered_qty": 0,
+                "delivered": False,
+            })
+
+        items_to_pack = []
+        for ck, rem in remaining_needed.items():
+            if rem <= 0:
+                continue
+            disp_default, econ, stype = COLONIZATION_COMMODITIES.get(
+                ck, (display_by_ck.get(ck) or ck.replace("_", " ").title(), "", "orbital")
+            )
+            items_to_pack.append({
+                "key": ck,
+                "commodity": display_by_ck.get(ck) or disp_default,
+                "needed": int(rem),
+                "fc_cargo": 0,
+                "quantity": int(rem),
+                "economy": econ,
+                "station_type": stype,
+            })
+        items_to_pack.sort(
+            key=lambda x: (
+                _COMMODITY_ORDER_MAP.get(_norm_comm(x.get("commodity") or x.get("key") or ""), 99999),
+                str(x.get("commodity") or "").lower(),
+            )
+        )
+
+        rc_data = {"linked_fc_ids": list(logistics.get("linked_fc_ids") or [])}
+        rebuilt_entries, _ = self._pack_trip_with_locked_rows(
+            cur_trip, locked_rows, items_to_pack, rc_data, stations, ship_caps, rc_cmdrs
+        )
+        self.manifest_entries = rebuilt_entries
+        self._prune_completed_trips()
+        total_tons = sum(int(e.get("qty", 0)) for e in self.manifest_entries if not e.get("is_trip"))
+        trip_count = len({e.get("trip_num") for e in self.manifest_entries if not e.get("is_trip")})
+        self.manifest_status = (
+            f"Auto-recalculated ({reason or 'commander pickup'}) | {trip_count} trip(s), {total_tons:,} t remaining."
+        )
+        logger.info("Carrier Load manifest auto-recalculated (%s): %d trip(s), %d t remaining",
+                    reason or "commander pickup", trip_count, total_tons)
+        return True
+
     def _apply_onboard_absolute(self, cur_trip: int, ck: str, onboard_qty: int, onboard_by_cmdr: dict | None = None) -> bool:
         """Authoritatively allocate onboard + delivered cargo across matching current-trip rows (supports over and lowering)."""
         matching = [
@@ -22209,6 +22499,32 @@ class WebView2Api:
                 for ck, c_qty in cmap.items():
                     if c_qty > 0 and self._maybe_swap_manifest_commanders(cur_trip, ck, disp_c, pickup_qty=c_qty, onboard_by_cmdr=onboard_by_cmdr):
                         changed = True
+        # Auto-recalculate manifests if any commander holds a needed commodity that mismatches cur_trip
+        mismatch_found = False
+        for f_cmdr_l, cmap in onboard_by_cmdr.items():
+            for ck, c_qty in cmap.items():
+                if c_qty <= 0:
+                    continue
+                assigned_cur = sum(
+                    max(0, int(e.get("qty", 0) or 0) - int(e.get("delivered_qty", 0) or 0))
+                    for e in self.manifest_entries
+                    if not e.get("is_trip")
+                    and e.get("trip_num") == cur_trip
+                    and not e.get("delivered")
+                    and _norm_comm(e.get("commodity", "")) == ck
+                    and str(e.get("ship") or "").strip().lower() == f_cmdr_l
+                )
+                if c_qty > assigned_cur and self._has_pickup_mismatch(cur_trip, ck, c_qty, cmdr_name=f_cmdr_l):
+                    mismatch_found = True
+                    break
+            if mismatch_found:
+                break
+        if mismatch_found and self._recalculate_manifests_for_pickups(
+            absolute_onboard_by_cmdr=onboard_by_cmdr,
+            cmdr_display=cmdr_display,
+            reason="Cargo.json pickup mismatch",
+        ):
+            return True
         all_cks = set(onboard.keys())
         for entry in self.manifest_entries:
             if not entry.get("is_trip") and entry.get("trip_num") == cur_trip:
@@ -22350,7 +22666,12 @@ class WebView2Api:
                         "station_type": "orbital",
                     })
                 logger.info("Included Tritium refuel in manifest: +%d t", trit_needed)
-            items_to_pack.sort(key=lambda x: str(x.get("commodity") or "").lower())
+            items_to_pack.sort(
+            key=lambda x: (
+                _COMMODITY_ORDER_MAP.get(_norm_comm(x.get("commodity") or x.get("key") or ""), 99999),
+                str(x.get("commodity") or "").lower(),
+            )
+        )
             with self.lock:
                 rc_cmdrs = self._get_rc_api_commanders()
                 cargo_snapshot = self._read_cargo_onboard_by_cmdr()
@@ -22403,93 +22724,9 @@ class WebView2Api:
                 remaining_items = [it for it in remaining_items if int(it.get("quantity", 0) or 0) > 0]
 
             if locked_rows:
-                pack_source = "market"
-                new_entries = [{
-                    "is_trip": True,
-                    "trip_num": 1,
-                    "ship": "",
-                    "station": "",
-                    "commodity": "",
-                    "qty": 0,
-                    "picked_up_qty": 0,
-                    "picked_up": False,
-                    "delivered_qty": 0,
-                    "delivered": False,
-                }]
-                trip1_rows = list(locked_rows)
-                free_ships = [
-                    (i, ship_caps[i] - used_by_ship[i])
-                    for i in range(len(ship_caps))
-                    if (ship_caps[i] - used_by_ship[i]) > 0
-                ]
-                leftover_items = [dict(it) for it in remaining_items]
-                if leftover_items and free_ships:
-                    first_pack = self._pack_manifest_items(
-                        leftover_items, rc_data, stations, [cap for _, cap in free_ships]
-                    )
-                    pack_source = first_pack.get("source", "market")
-                    packed_on_cur = {}
-                    in_trip1 = False
-                    for idx, row in enumerate(first_pack.get("rows") or []):
-                        if idx in (first_pack.get("trip_rows") or set()):
-                            t_num = int(row[1])
-                            if t_num == 1:
-                                in_trip1 = True
-                                continue
-                            else:
-                                break
-                        if not in_trip1:
-                            continue
-                        ship_label = str(row[0] or "")
-                        mapped_ship = ship_label
-                        if ship_label.lower().startswith("ship "):
-                            try:
-                                k = int(ship_label.split()[1]) - 1
-                                if 0 <= k < len(free_ships):
-                                    mapped_ship = _map_ship_label_to_cmdr(f"Ship {free_ships[k][0] + 1}", rc_cmdrs)
-                            except (ValueError, IndexError):
-                                pass
-                        qty_val = int(row[3])
-                        trip1_rows.append({
-                            "is_trip": False,
-                            "trip_num": 1,
-                            "ship": mapped_ship,
-                            "station": row[1],
-                            "commodity": row[2],
-                            "qty": qty_val,
-                            "picked_up_qty": 0,
-                            "picked_up": False,
-                            "delivered_qty": 0,
-                            "delivered": False,
-                        })
-                        ck = _norm_comm(row[2])
-                        packed_on_cur[ck] = packed_on_cur.get(ck, 0) + qty_val
-                    if packed_on_cur:
-                        next_leftover = []
-                        for it in leftover_items:
-                            ck = _norm_comm(it.get("commodity") or it.get("key") or "")
-                            used_q = min(int(it.get("quantity", 0) or 0), packed_on_cur.get(ck, 0))
-                            if used_q > 0:
-                                packed_on_cur[ck] -= used_q
-                            rem_q = int(it.get("quantity", 0) or 0) - used_q
-                            if rem_q > 0:
-                                it_copy = dict(it)
-                                it_copy["quantity"] = rem_q
-                                next_leftover.append(it_copy)
-                        leftover_items = next_leftover
-                trip1_rows.sort(
-                    key=lambda r: (
-                        _resolve_ship_index(str(r.get("ship") or ""), rc_cmdrs)
-                        if _resolve_ship_index(str(r.get("ship") or ""), rc_cmdrs) is not None
-                        else 999,
-                        0 if r.get("picked_up") else 1,
-                    )
+                new_entries, pack_source = self._pack_trip_with_locked_rows(
+                    1, locked_rows, remaining_items, rc_data, stations, ship_caps, rc_cmdrs
                 )
-                new_entries.extend(trip1_rows)
-                if leftover_items:
-                    rest_pack = self._pack_manifest_items(leftover_items, rc_data, stations, ship_caps)
-                    pack_source = rest_pack.get("source", pack_source)
-                    new_entries.extend(self._packed_to_manifest_entries(rest_pack, start_trip_num=2, rc_cmdrs=rc_cmdrs))
                 total_trips_out = len({e.get("trip_num") for e in new_entries if not e.get("is_trip")})
                 total_tons_out = sum(int(e.get("qty", 0) or 0) for e in new_entries if not e.get("is_trip"))
                 packed = {"source": pack_source, "total_trips": total_trips_out, "total_tons": total_tons_out}
@@ -22555,6 +22792,184 @@ class WebView2Api:
         self._local_cmdrs_cache_ts = time.time()
         logger.debug("Local journal commanders refreshed: %s", sorted(cmdrs))
         return set(cmdrs)
+
+    def _pack_trip_with_locked_rows(
+        self,
+        cur_trip: int,
+        locked_rows: list,
+        items_to_pack: list,
+        rc_data: dict,
+        stations: list,
+        ship_caps: list,
+        rc_cmdrs: list,
+    ) -> tuple:
+        """Pack remaining items around locked rows, enforcing 1 station per ship per trip and contiguous grouping."""
+        rc_canon = {str(c).strip().lower(): str(c).strip() for c in (rc_cmdrs or []) if str(c).strip()}
+        rebuilt_entries = [{
+            "is_trip": True,
+            "trip_num": cur_trip,
+            "ship": "",
+            "station": "",
+            "commodity": "",
+            "qty": 0,
+            "picked_up_qty": 0,
+            "picked_up": False,
+            "delivered_qty": 0,
+            "delivered": False,
+        }]
+        norm_locked = []
+        used_by_ship = [0] * len(ship_caps)
+        locked_station_by_ship = {}
+        for r in locked_rows:
+            rcopy = dict(r)
+            s_raw = str(rcopy.get("ship") or "").strip()
+            if s_raw:
+                rcopy["ship"] = rc_canon.get(s_raw.lower(), s_raw)
+            norm_locked.append(rcopy)
+            s_idx = _resolve_ship_index(str(rcopy.get("ship") or "").strip(), rc_cmdrs)
+            if s_idx is None and used_by_ship:
+                s_idx = 0
+            if s_idx is not None and 0 <= s_idx < len(used_by_ship):
+                used_by_ship[s_idx] += int(rcopy.get("qty", 0) or 0)
+                st_name = str(rcopy.get("station") or "").strip()
+                if st_name and s_idx not in locked_station_by_ship:
+                    locked_station_by_ship[s_idx] = st_name
+        rebuilt_entries.extend(norm_locked)
+
+        pack_source = "market"
+        leftover_items = [dict(it) for it in items_to_pack]
+
+        def _consume_leftover(items_list: list, packed_counts: dict) -> list:
+            if not packed_counts:
+                return items_list
+            nxt = []
+            for it in items_list:
+                r_ck = _norm_comm(it.get("commodity") or it.get("key") or "")
+                used_q = min(int(it.get("quantity", 0) or 0), packed_counts.get(r_ck, 0))
+                if used_q > 0:
+                    packed_counts[r_ck] -= used_q
+                rem_q = int(it.get("quantity", 0) or 0) - used_q
+                if rem_q > 0:
+                    it_c = dict(it)
+                    it_c["quantity"] = rem_q
+                    nxt.append(it_c)
+            return nxt
+
+        def _pack_trip1_subset(sub_ships: list, allowed_station_by_slot: dict | None = None):
+            nonlocal leftover_items, pack_source
+            if not leftover_items or not sub_ships:
+                return
+            pack_res = self._pack_manifest_items(
+                leftover_items, rc_data, stations, [cap for _, cap in sub_ships]
+            )
+            pack_source = pack_res.get("source", pack_source)
+            packed_on_cur = {}
+            in_trip1 = False
+            for idx, row in enumerate(pack_res.get("rows") or []):
+                if idx in (pack_res.get("trip_rows") or set()):
+                    if int(row[1]) == 1:
+                        in_trip1 = True
+                        continue
+                    break
+                if not in_trip1:
+                    continue
+                ship_label = str(row[0] or "")
+                slot_k = 0
+                if ship_label.lower().startswith("ship "):
+                    try:
+                        slot_k = int(ship_label.split()[1]) - 1
+                    except (ValueError, IndexError):
+                        slot_k = 0
+                if not (0 <= slot_k < len(sub_ships)):
+                    continue
+                real_idx = sub_ships[slot_k][0]
+                row_station = str(row[1] or "").strip()
+                if allowed_station_by_slot is not None:
+                    req_st = allowed_station_by_slot.get(real_idx, "")
+                    if req_st and row_station and row_station.lower() != req_st.lower():
+                        continue
+                mapped_ship = _map_ship_label_to_cmdr(f"Ship {real_idx + 1}", rc_cmdrs) if rc_cmdrs else f"Ship {real_idx + 1}"
+                qty_val = int(row[3])
+                rebuilt_entries.append({
+                    "is_trip": False,
+                    "trip_num": cur_trip,
+                    "ship": mapped_ship,
+                    "station": row[1],
+                    "commodity": row[2],
+                    "qty": qty_val,
+                    "picked_up_qty": 0,
+                    "picked_up": False,
+                    "delivered_qty": 0,
+                    "delivered": False,
+                })
+                r_ck = _norm_comm(row[2])
+                packed_on_cur[r_ck] = packed_on_cur.get(r_ck, 0) + qty_val
+            leftover_items = _consume_leftover(leftover_items, packed_on_cur)
+
+        committed_ships = [
+            (i, ship_caps[i] - used_by_ship[i])
+            for i in range(len(ship_caps))
+            if (ship_caps[i] - used_by_ship[i]) > 0 and i in locked_station_by_ship
+        ]
+        if committed_ships:
+            _pack_trip1_subset(committed_ships, allowed_station_by_slot=locked_station_by_ship)
+
+        uncommitted_ships = [
+            (i, ship_caps[i] - used_by_ship[i])
+            for i in range(len(ship_caps))
+            if (ship_caps[i] - used_by_ship[i]) > 0 and i not in locked_station_by_ship
+        ]
+        if uncommitted_ships:
+            _pack_trip1_subset(uncommitted_ships, allowed_station_by_slot=None)
+
+        if leftover_items:
+            rest_pack = self._pack_manifest_items(leftover_items, rc_data, stations, ship_caps)
+            pack_source = rest_pack.get("source", pack_source)
+            rebuilt_entries.extend(self._packed_to_manifest_entries(rest_pack, start_trip_num=cur_trip + 1, rc_cmdrs=rc_cmdrs))
+
+        # Group each trip's rows contiguously by commander/ship
+        grouped_entries = []
+        trip_headers = {}
+        trip_rows_map = {}
+        trip_order = []
+        for row in rebuilt_entries:
+            t_num = int(row.get("trip_num") or cur_trip)
+            if t_num not in trip_rows_map:
+                trip_rows_map[t_num] = []
+                trip_order.append(t_num)
+            if row.get("is_trip"):
+                trip_headers[t_num] = row
+            else:
+                trip_rows_map[t_num].append(row)
+
+        ship_first_seen = {}
+        for t_num in trip_order:
+            if t_num in trip_headers:
+                grouped_entries.append(trip_headers[t_num])
+            rows_t = trip_rows_map[t_num]
+            for r in rows_t:
+                sl = str(r.get("ship") or "").strip().lower()
+                if sl not in ship_first_seen:
+                    ship_first_seen[sl] = len(ship_first_seen)
+
+            def _row_group_key(r: dict):
+                s_raw = str(r.get("ship") or "").strip()
+                s_idx = _resolve_ship_index(s_raw, rc_cmdrs)
+                ship_k = (0, s_idx) if s_idx is not None else (1, ship_first_seen.get(s_raw.lower(), 999))
+                state_k = 0 if (r.get("delivered") or int(r.get("delivered_qty", 0) or 0) > 0) else (
+                    1 if (r.get("picked_up") or int(r.get("picked_up_qty", 0) or 0) > 0) else 2
+                )
+                return (
+                    ship_k,
+                    state_k,
+                    _COMMODITY_ORDER_MAP.get(_norm_comm(r.get("commodity", "")), 99999),
+                    str(r.get("commodity") or "").lower(),
+                )
+
+            rows_t.sort(key=_row_group_key)
+            grouped_entries.extend(rows_t)
+
+        return grouped_entries, pack_source
 
     def _pack_manifest_items(self, items: list, rc_data: dict, stations: list, ship_caps: list) -> dict:
         if not items:
@@ -22816,99 +23231,21 @@ class WebView2Api:
                         "economy": econ,
                         "station_type": stype,
                     })
-                items_to_pack.sort(key=lambda x: str(x.get("commodity") or "").lower())
+                items_to_pack.sort(
+            key=lambda x: (
+                _COMMODITY_ORDER_MAP.get(_norm_comm(x.get("commodity") or x.get("key") or ""), 99999),
+                str(x.get("commodity") or "").lower(),
+            )
+        )
 
                 rc_cmdrs = self._get_rc_api_commanders()
-                rebuilt_entries = []
                 if not locked_rows:
                     packed = self._pack_manifest_items(items_to_pack, rc_data, stations, ship_caps)
                     rebuilt_entries = self._packed_to_manifest_entries(packed, start_trip_num=1, rc_cmdrs=rc_cmdrs)
                 else:
-                    rebuilt_entries.append({
-                        "is_trip": True,
-                        "trip_num": cur_trip,
-                        "ship": "",
-                        "station": "",
-                        "commodity": "",
-                        "qty": 0,
-                        "picked_up_qty": 0,
-                        "picked_up": False,
-                        "delivered_qty": 0,
-                        "delivered": False,
-                    })
-                    rebuilt_entries.extend(locked_rows)
-
-                    used_by_ship = [0] * len(ship_caps)
-                    for r in locked_rows:
-                        ship_str = str(r.get("ship") or "").strip()
-                        s_idx = _resolve_ship_index(ship_str, rc_cmdrs)
-                        if s_idx is not None and 0 <= s_idx < len(used_by_ship):
-                            used_by_ship[s_idx] += int(r.get("qty", 0) or 0)
-
-                    free_ships = [
-                        (i, ship_caps[i] - used_by_ship[i])
-                        for i in range(len(ship_caps))
-                        if (ship_caps[i] - used_by_ship[i]) > 0
-                    ]
-                    leftover_items = [dict(it) for it in items_to_pack]
-                    if leftover_items and free_ships:
-                        first_pack = self._pack_manifest_items(
-                            leftover_items, rc_data, stations, [cap for _, cap in free_ships]
-                        )
-                        packed_on_cur = {}
-                        in_trip1 = False
-                        for idx, row in enumerate(first_pack.get("rows") or []):
-                            if idx in (first_pack.get("trip_rows") or set()):
-                                t_num = int(row[1])
-                                if t_num == 1:
-                                    in_trip1 = True
-                                    continue
-                                else:
-                                    break
-                            if not in_trip1:
-                                continue
-                            ship_label = str(row[0] or "")
-                            mapped_ship = ship_label
-                            if ship_label.lower().startswith("ship "):
-                                try:
-                                    k = int(ship_label.split()[1]) - 1
-                                    if 0 <= k < len(free_ships):
-                                        mapped_ship = _map_ship_label_to_cmdr(f"Ship {free_ships[k][0] + 1}", rc_cmdrs)
-                                except (ValueError, IndexError):
-                                    pass
-                            qty_val = int(row[3])
-                            rebuilt_entries.append({
-                                "is_trip": False,
-                                "trip_num": cur_trip,
-                                "ship": mapped_ship,
-                                "station": row[1],
-                                "commodity": row[2],
-                                "qty": qty_val,
-                                "picked_up_qty": 0,
-                                "picked_up": False,
-                                "delivered_qty": 0,
-                                "delivered": False,
-                            })
-                            ck = _norm_comm(row[2])
-                            packed_on_cur[ck] = packed_on_cur.get(ck, 0) + qty_val
-
-                        if packed_on_cur:
-                            next_leftover = []
-                            for it in leftover_items:
-                                ck = _norm_comm(it.get("commodity") or it.get("key") or "")
-                                used_q = min(int(it.get("quantity", 0) or 0), packed_on_cur.get(ck, 0))
-                                if used_q > 0:
-                                    packed_on_cur[ck] -= used_q
-                                rem_q = int(it.get("quantity", 0) or 0) - used_q
-                                if rem_q > 0:
-                                    it_copy = dict(it)
-                                    it_copy["quantity"] = rem_q
-                                    next_leftover.append(it_copy)
-                            leftover_items = next_leftover
-
-                    if leftover_items:
-                        rest_pack = self._pack_manifest_items(leftover_items, rc_data, stations, ship_caps)
-                        rebuilt_entries.extend(self._packed_to_manifest_entries(rest_pack, start_trip_num=cur_trip + 1, rc_cmdrs=rc_cmdrs))
+                    rebuilt_entries, _ = self._pack_trip_with_locked_rows(
+                        cur_trip, locked_rows, items_to_pack, rc_data, stations, ship_caps, rc_cmdrs
+                    )
 
                 self.manifest_entries = rebuilt_entries
                 self._prune_completed_trips()
@@ -23908,7 +24245,7 @@ class WebView2Api:
         staged = app_updater.download_and_stage_update(
             download_url=url,
             asset_name=str(asset_name or "EDLogistics-update.zip"),
-            app_dir=APP_DIR,
+            app_dir=SCRIPT_DIR,
             current_version=APP_VERSION,
         )
         if not staged.get("ok"):
@@ -23923,7 +24260,7 @@ class WebView2Api:
             }
         launched = app_updater.launch_updater_and_exit(
             staged_dir=staged["staged_dir"],
-            app_dir=APP_DIR,
+            app_dir=SCRIPT_DIR,
             pid=os.getpid(),
         )
         if not launched.get("ok"):
@@ -23988,6 +24325,8 @@ def main():
                 api._community_sync.stop()
             if getattr(api, "_heartbeat", None) is not None:
                 api._heartbeat.stop(send_shutdown=True)
+            if getattr(api, "_plugins", None) is not None:
+                api._plugins.stop()
             if os.name == "nt":
                 k32 = ctypes.windll.kernel32
                 with api.lock:

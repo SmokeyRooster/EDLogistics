@@ -8,6 +8,7 @@ station_market_cache.json
 enhanced_queue.json
 ananke_batch_queue.json
 window_geometry.json
+/plugins/
 logs/
 *.log
 

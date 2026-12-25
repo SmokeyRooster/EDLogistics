@@ -1,0 +1,7 @@
+{
+  "name": "Jump Counter",
+  "version": "1.0",
+  "author": "EDLogistics",
+  "description": "Counts the jumps made while the app is running.",
+  "api_version": 1
+}

@@ -1,4 +1,4 @@
-# EDLogistics v2.5.2 — User Guide
+# EDLogistics v2.5.4 — User Guide
 
 Welcome to **EDLogistics**, a GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with Microsoft Edge WebView2. This guide walks you through installation, initial setup, auto-updates, Themes, Community Data Sync, Fleet Management (Dashboard & Dispatch), Carrier Load Mission Planner, Colonization Suite (Carrier Load, System Build, System View, Nexus, Group Op), Navigation (Colonization & Neutron), and troubleshooting.
 
@@ -11,12 +11,12 @@ Welcome to **EDLogistics**, a GPU-accelerated Windows desktop dashboard for **El
 - **WebView2 Runtime**: Pre-installed on Windows 11 and most Windows 10 systems. If EDLogistics does not open, install the **Evergreen Standalone Installer** from Microsoft's WebView2 Runtime download page.
 
 ### Extracting & Unblocking
-1. Download `EDLogistics-v2.5.1.zip`.
+1. Download `EDLogistics-v2.5.4.zip`.
 2. **Unblock the archive** (recommended before extracting so Windows does not block `.dll` files):
-   - Right-click `EDLogistics-v2.5.1.zip` → **Properties** → check **Unblock** → **Apply**, **or**
+   - Right-click `EDLogistics-v2.5.4.zip` → **Properties** → check **Unblock** → **Apply**, **or**
    - Run in PowerShell:
      ```powershell
-     Unblock-File .\EDLogistics-v2.5.1.zip
+     Unblock-File .\EDLogistics-v2.5.4.zip
      ```
 3. Extract the entire folder to a **writable** location (e.g., `C:\Games\EDLogistics\` or your Desktop).
    - *Note*: If you extract into a read-only folder such as `C:\Program Files\`, EDLogistics automatically stores settings and logs in `%LOCALAPPDATA%\EDLogistics\`.
@@ -28,6 +28,7 @@ Welcome to **EDLogistics**, a GPU-accelerated Windows desktop dashboard for **El
 ### Automatic Updates (GitHub Releases)
 - When a GitHub repository is configured, EDLogistics checks for newer releases automatically after startup (and manually via **`☰ → Check for Updates`**).
 - When a newer version is available, click **Update & Restart** to download and install the update automatically while preserving your `user_config.json`, logs, and caches, or click **Skip This Version** / **Later**.
+- Versions 2.5.2 and 2.5.3 cannot update themselves. From those, download the new release by hand once and extract it over your old folder.
 
 ---
 
@@ -58,6 +59,10 @@ Click the **`☰`** menu in the top-right bar and open **Setup** to configure yo
    - Set your Discord User ID (via **`☰ → Set Discord User ID`** or Setup) so the `/addscore` bottom bar can generate ready-to-paste Discord commands.
 8. **Themes (`☰`)**:
    - Choose from 5 persistent themes in the **`☰`** menu: **Default**, **Piracy**, **Miner**, **Combat**, and **Emissary**. All tabs, tables, and modals adapt to your selected theme.
+9. **Plugins** *(optional)*:
+   - Copy a plugin's folder into the `plugins` folder (**Open Plugins Folder**), click **Refresh**, and tick it.
+   - A plugin is a program made by someone else. It can read your files, including your API keys, and use the network. Only switch on plugins from people you trust.
+   - Writing one is described in `PLUGINS.md`.
 
 ---
 

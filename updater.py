@@ -36,6 +36,7 @@ PRESERVED_NAMES = frozenset({
     "station_market_cache.json",
     "window_geometry.json",
     "logs",
+    "plugins",
 })
 
 
@@ -266,14 +267,27 @@ if (Test-Path $exePath) {{
 Start-Sleep -Milliseconds 500
 Remove-Item -Path $stageBase -Recurse -Force -ErrorAction SilentlyContinue
 """
-    with open(script_path, "w", encoding="utf-8") as f:
+    with open(script_path, "w", encoding="utf-8-sig") as f:
         f.write(ps_script)
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    logger.info("Launching detached updater swapper for PID %d", target_pid)
-    subprocess.Popen(
+    # A hidden console: with DETACHED_PROCESS PowerShell has none and the script may never run
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    logger.info("Launching updater swapper for PID %d: %s", target_pid, script_path)
+    if getattr(sys, "frozen", False):
+        # PyInstaller points the DLL search at _internal and children inherit it; the swapper replaces that folder
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        except Exception as exc:
+            logger.debug("Could not reset the DLL folder: %s", exc)
+    proc = subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
         creationflags=flags,
         close_fds=True,
+        cwd=tempfile.gettempdir(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
+    logger.debug("Updater swapper started as PID %d", proc.pid)
     return {"ok": True, "script_path": script_path}

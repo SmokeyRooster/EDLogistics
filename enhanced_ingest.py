@@ -198,6 +198,10 @@ def _import_wire(item: Dict[str, Any]) -> Dict[str, Any]:
     """The import is strict: systemId64 must be present (null if unknown), pos is three numbers or absent."""
     out = _wire(item)
     out.setdefault("systemId64", None)
+    # Lines queued by an earlier version can name the system being left: send the address only
+    if (out.get("data") or {}).get("event") == "FSSSignalDiscovered" and not item.get("_named"):
+        out["system"] = None
+        out.pop("pos", None)
     pos = out.get("pos")
     if "pos" in out and not (isinstance(pos, list) and len(pos) == 3
                              and all(isinstance(v, (int, float)) for v in pos)):
@@ -218,6 +222,8 @@ class EnhancedIngest:
         self.imported_files: Set[str] = set()
         self.consent_by_fid: Dict[str, Any] = {}
         self.blocked: Dict[str, float] = {}
+        self.not_linked: Set[str] = set()     # commanders the server refused with 403
+        self._deferred: Set[str] = set()      # journals to read on a later run
         self.auth_fp = ""
         self.key_fp = ""             # the key the state below belongs to
         self.no_owner_fp = ""        # key that belongs to no commander
@@ -251,6 +257,10 @@ class EnhancedIngest:
         self.live_next_poll_ts = 0.0
         self.live_last_post_ts = 0.0
         self.live_buffer: List[Dict[str, Any]] = []
+        self._folder_cmdr: Dict[str, Tuple[str, str]] = {}   # journal folder -> who plays there
+        self._status_sent: Dict[str, Tuple[Any, Any]] = {}  # folder -> (timestamp, flags) last sent
+        self._status_last: Dict[str, float] = {}
+        self._status_next_ts = 0.0        # wait asked for by the server
         self.live_last_known: Dict[str, Dict[str, Any]] = {}  # key -> event dict
         self.live_folder: str = ""
         self.live_fid: str = ""
@@ -289,6 +299,8 @@ class EnhancedIngest:
                 self.key_fp = fp
                 self.consent_by_fid.clear()
                 self.blocked.clear()
+                self.not_linked.clear()
+                self._deferred.clear()
                 self.probe.clear()
                 self.no_owner_fp = ""
                 self.backoff = self.next_try = 0.0
@@ -538,6 +550,8 @@ class EnhancedIngest:
                     held.append((name, ev))
                 return
 
+            if folder:
+                self._folder_cmdr[os.path.normpath(folder)] = (fid, cmdr)
             if folder and (is_live or not self.live_fid):
                 self.live_folder = folder
                 self.live_fid = fid
@@ -664,6 +678,12 @@ class EnhancedIngest:
             return ("The GDR could not match this commander. Allow sending the commander name, or sign in to Atlas with this commander once.")
         return "GDN Uplink: a commander is not linked to your key - link it on Atlas > Commander Manager."
 
+    def _log_not_taken(self, kind: str, rid: str, res: Any) -> None:
+        entries = res.get("notTaken") if isinstance(res, dict) else None
+        if entries:
+            logger.warning("Enhanced %s X-Request-Id=%s: %d entr(ies) not taken: %s", kind, rid,
+                           len(entries), json.dumps(entries[:5] if isinstance(entries, list) else entries)[:800])
+
     # ---- HTTP helpers -----------------------------------------------------------
     def _headers(self, key: str, fid: str = "", cmdr: str = "") -> Dict[str, str]:
         h = {
@@ -742,6 +762,7 @@ class EnhancedIngest:
                 logger.warning("Enhanced ingest: key belongs to no commander; queue kept")
                 return None
             self.consent_by_fid[fid] = (classes, time.time())
+            self.not_linked.discard(fid)
             logger.info(
                 "Enhanced ingest: consent classes %s (X-Request-Id=%s)",
                 sorted(classes),
@@ -753,9 +774,15 @@ class EnhancedIngest:
             if exc.code == 401:
                 self._on_401(key, rid)
             elif exc.code == 403:
+                try:
+                    said = str(json.loads(exc.read().decode("utf-8", "ignore")).get("error") or "").strip()[:200]
+                except Exception:
+                    said = ""
                 self.blocked[fid] = time.time() + 600
-                self.status["last_error"] = self._not_linked_message()
-                logger.warning("Enhanced ingest: consent 403 (not linked) X-Request-Id=%s - holding 10 min", rid)
+                self.not_linked.add(fid)
+                self.status["last_error"] = f"{cmdr or fid}: {said}" if said else self._not_linked_message()
+                logger.warning("Enhanced ingest: consent 403 (not linked) for %s %s X-Request-Id=%s - holding 10 min: %s",
+                               fid, cmdr, rid, said)
             else:
                 logger.warning("Enhanced ingest: consent HTTP %d X-Request-Id=%s", exc.code, rid)
                 self.status["last_error"] = f"consent HTTP {exc.code}"
@@ -814,18 +841,6 @@ class EnhancedIngest:
             fid = self.live_fid
             cmdr = self.live_cmdr
 
-        if folder and len(events) < LIVE_MAX_LINES:
-            st_path = os.path.join(folder, "Status.json")
-            if os.path.isfile(st_path):
-                try:
-                    with open(st_path, "r", encoding="utf-8") as sf:
-                        st_doc = json.load(sf)
-                    if isinstance(st_doc, dict):
-                        st_doc["event"] = "Status"
-                        events.append(st_doc)
-                except Exception:
-                    pass
-
         if not events:
             return
 
@@ -840,6 +855,64 @@ class EnhancedIngest:
         except Exception as exc:
             logger.debug("Enhanced live POST failed: %s", exc)
 
+    # ---- ship status (Entry 22) --------------------------------------------------
+    def _tick_status(self, key: str) -> None:
+        """Send each journal folder's Status.json under the commander who plays there."""
+        with self.lock:
+            folders = list(self._folder_cmdr.items())
+        for folder, (fid, cmdr) in folders:
+            self._send_status(key, folder, fid, cmdr)
+
+    def _send_status(self, key: str, folder: str, fid: str, cmdr: str) -> None:
+        """At once when the flags change, else once a second, and only with a new timestamp."""
+        now = time.time()
+        with self.lock:
+            consent = self.consent_by_fid.get(fid)
+            if (not key or not self._feature_enabled() or now < self._status_next_ts
+                    or now < self.next_try or not consent or not consent[0] or self.blocked.get(fid, 0) > now
+                    or self.key_without_commander(key)
+                    or self.auth_fp == hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]):
+                return
+        try:
+            with open(os.path.join(folder, "Status.json"), "r", encoding="utf-8") as handle:
+                doc = json.load(handle)
+        except (OSError, ValueError):
+            return  # missing, or being written: read again next round
+        if not isinstance(doc, dict):
+            return
+        stamp = _ts(doc.get("timestamp"))
+        flags = (doc.get("Flags"), doc.get("Flags2"))
+        last = self._status_sent.get(folder)
+        if stamp is None or last == (stamp, flags):
+            return
+        # A file left over from an earlier session (game closed) is never sent
+        if last is None and now - stamp > FRESH_S:
+            return
+        changed = last is None or flags != last[1]
+        if not changed and now - self._status_last.get(folder, 0.0) < 1.0:
+            return
+        doc["event"] = "Status"
+        body = json.dumps({"events": [doc]}, separators=(",", ":")).encode("utf-8")
+        self._status_last[folder] = now
+        try:
+            self._call(LIVE_URL, key, body, fid, cmdr)
+            self._status_sent[folder] = (stamp, flags)
+            if changed:
+                logger.debug("Enhanced status: sent for %s, Flags=%s Flags2=%s", fid, *flags)
+        except urllib.error.HTTPError as exc:
+            rid = (exc.headers.get("X-Request-Id") if exc.headers else None) or "-"
+            if exc.code == 401:
+                self._on_401(key, rid)
+            self._status_next_ts = now + (_retry_after(exc.headers) or (60.0 if exc.code in (429, 503) else 30.0))
+            logger.warning("Enhanced status HTTP %d for %s X-Request-Id=%s", exc.code, fid, rid)
+            try:
+                exc.close()
+            except Exception:
+                pass
+        except Exception as exc:
+            self._status_next_ts = now + 10.0
+            logger.debug("Enhanced status POST failed: %s", exc)
+
     # ---- old journals import (Entry 21) -----------------------------------------
     def _scan_next_old_journal(self) -> bool:
         """Read one un-imported Journal.*.log (oldest first, read-only) into import_queues."""
@@ -847,10 +920,13 @@ class EnhancedIngest:
             dirs = sorted(self.journal_dirs)
             done = set(self.imported_files)
             live_paths = set(self._live_paths)
+            done |= self._deferred
             # Files whose lines are still queued are not read again
             done |= {e["_file"] for q in list(self.queues.values()) + list(self.import_queues.values())
                      for e in q if e.get("_file")}
-            if self._queued_total() >= MAX_QUEUED:
+            sendable = sum(len(v) for qs in (self.queues, self.import_queues)
+                           for f, v in qs.items() if f not in self.not_linked)
+            if sendable >= MAX_QUEUED:
                 logger.debug("Enhanced import: queue is full, reading pauses")
                 return False
             whole_lines = bool(self.health.get("wholeLines", True))
@@ -883,6 +959,7 @@ class EnhancedIngest:
         queued: Dict[str, List[Dict[str, Any]]] = {}   # one queue per commander
         names: Dict[str, str] = {}
         skip_file = False
+        systems: Dict[Any, Dict[str, Any]] = {}   # SystemAddress -> name and position, from this file
 
         try:
             with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -924,6 +1001,7 @@ class EnhancedIngest:
                                     "name": str(ev["StarSystem"]).strip(),
                                     "pos": list(ev["StarPos"]) if isinstance(ev.get("StarPos"), list) and len(ev["StarPos"]) == 3 else None,
                                 }
+                                systems[sys_rec["id64"]] = sys_rec
                             except (TypeError, ValueError):
                                 pass
 
@@ -938,7 +1016,8 @@ class EnhancedIngest:
                         data = _strip(data)
                         if name in ("Scan", "SAAScanComplete") and "BodyName" in ev and "body" not in data:
                             data["body"] = ev["BodyName"]
-                        if sys_rec and sys_rec.get("name") and "systemName" not in data:
+                        if (sys_rec and sys_rec.get("name") and "systemName" not in data
+                                and data.get("SystemAddress", sys_rec["id64"]) == sys_rec["id64"]):
                             data["systemName"] = sys_rec["name"]
                     if len(json.dumps(data, separators=(",", ":")).encode("utf-8")) > max_line:
                         continue
@@ -948,11 +1027,6 @@ class EnhancedIngest:
                         item["systemId64"] = ev["SystemAddress"]
                     elif sys_rec is not None:
                         item["systemId64"] = sys_rec["id64"]
-                    if sys_rec is not None:
-                        if sys_rec.get("name"):
-                            item["system"] = sys_rec["name"]
-                        if sys_rec.get("pos"):
-                            item["pos"] = sys_rec["pos"]
 
                     if fid:
                         names[fid] = cmdr
@@ -968,8 +1042,24 @@ class EnhancedIngest:
             logger.debug("Enhanced import: failed reading %s: %s", os.path.basename(target_path), exc)
             return False
 
+        # Filled in after reading: scan signals are written before the jump line that names their system
+        for items in list(queued.values()) + [pending_pre_fid]:
+            for item in items:
+                rec = systems.get(item.get("systemId64"))
+                item["system"] = rec["name"] if rec else None
+                item["_named"] = True
+                if rec and rec.get("pos"):
+                    item["pos"] = rec["pos"]
+
         with self.lock:
             self.dirty = True
+            # An unlinked commander's queue is capped; the file is left for a later run
+            if queued and all(f in self.not_linked and len(self.import_queues.get(f, [])) >= MAX_QUEUED
+                              for f in queued):
+                self._deferred.add(target_path)
+                logger.debug("Enhanced import: %s left for later, commander not linked",
+                             os.path.basename(target_path))
+                return True
             if skip_file or not queued:
                 self.imported_files.add(target_path)  # nothing to send from this file
                 logger.debug("Enhanced import: marked %s done (skipped=%s, nothing to send)",
@@ -1022,6 +1112,10 @@ class EnhancedIngest:
             status, text, hdrs = self._call(IMPORT_URL, key, body, fid, cmdr)
             rid = (hdrs.get("X-Request-Id") if hdrs else None) or "-"
             logger.info("Enhanced import POST -> HTTP %d X-Request-Id=%s sent=%d", status, rid, len(batch))
+            try:
+                self._log_not_taken("import", rid, json.loads(text or "{}"))
+            except ValueError:
+                pass
             with self.lock:
                 self._accepted("import", fid, len(batch))
                 self._remove(self.import_queues, fid, batch)
@@ -1038,6 +1132,7 @@ class EnhancedIngest:
             elif code == 403:
                 self.consent_by_fid.pop(fid, None)
                 self.blocked[fid] = now + 600.0
+                self.not_linked.add(fid)
                 logger.warning("Enhanced import HTTP 403 X-Request-Id=%s - holding 10 min", rid)
             elif code in (429, 503):
                 self._import_next_ts = now + (_retry_after(exc.headers) or 60.0)
@@ -1143,6 +1238,7 @@ class EnhancedIngest:
 
         if self._thread is None:
             self._send_next(key)  # no sender thread: one request per tick
+            self._tick_status(key)
         # Old journals and the backlog go beside the new lines
         if now >= self.next_try and self.auth_fp != hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]:
             self._tick_import(key)
@@ -1166,6 +1262,7 @@ class EnhancedIngest:
                     self.tick()
                 self._resolve_waiting()
                 self._dispatch()
+                self._tick_status(self._has_key())
             except Exception as exc:
                 logger.warning("Enhanced ingest sender error: %s", exc)
 
@@ -1269,6 +1366,7 @@ class EnhancedIngest:
                 res = json.loads(text or "{}")
             except Exception:
                 res = {}
+            self._log_not_taken("ingest", rid, res)
             logger.info(
                 "Enhanced ingest POST -> HTTP %d X-Request-Id=%s sent=%d accepted=%s new=%s dropped=%s",
                 status,
@@ -1317,6 +1415,7 @@ class EnhancedIngest:
                     self.consent_by_fid.pop(fid, None)
                     if is_not_linked:
                         self.blocked[fid] = time.time() + 600.0
+                        self.not_linked.add(fid)
                         self.status.update(
                             state="held",
                             last_error=self._not_linked_message(),
