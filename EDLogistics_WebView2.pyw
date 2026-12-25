@@ -23908,7 +23908,7 @@ class WebView2Api:
         staged = app_updater.download_and_stage_update(
             download_url=url,
             asset_name=str(asset_name or "EDLogistics-update.zip"),
-            app_dir=APP_DIR,
+            app_dir=SCRIPT_DIR,
             current_version=APP_VERSION,
         )
         if not staged.get("ok"):
@@ -23923,7 +23923,7 @@ class WebView2Api:
             }
         launched = app_updater.launch_updater_and_exit(
             staged_dir=staged["staged_dir"],
-            app_dir=APP_DIR,
+            app_dir=SCRIPT_DIR,
             pid=os.getpid(),
         )
         if not launched.get("ok"):
