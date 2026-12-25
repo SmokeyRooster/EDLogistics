@@ -550,7 +550,8 @@ def _station_route_cost(
     else:
         dist_ls = 999999.0
 
-    return (-prio, same_sys, same_body, ground_pen, dist_ls, str(st.get("name") or "").lower())
+    dist_ly = float(st.get("dist_ly") or 0.0)  # set for markets outside the commanders' system
+    return (-prio, dist_ly, same_sys, same_body, dist_ls, ground_pen, str(st.get("name") or "").lower())
 
 
 def optimize_manifest_with_market_data(

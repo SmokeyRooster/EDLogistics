@@ -80,7 +80,9 @@ plugins. That also means:
 - There is no `localStorage` or cookies: keep data in `context.data_dir` through `plugin_call`.
 - Put scripts and styles in `js` and `css`; the frame cannot load files from your folder.
 - The app's theme colours are available as CSS variables: `--bg-main`, `--bg-panel`, `--bg-card`,
-  `--bg-btn`, `--accent`, `--border`, `--fg-primary`, `--fg-muted`.
+  `--bg-btn`, `--bg-btn-hover`, `--bg-select`, `--accent`, `--accent-fg` (text on an accent fill),
+  `--border`, `--fg-primary`, `--fg-muted`, `--fg-ok`, `--fg-warn`, `--fg-danger`. An open tab is
+  updated as soon as the theme changes.
 
 ## Calls from your tab
 

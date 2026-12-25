@@ -35,6 +35,11 @@ except ImportError:
     verify_api_key = None  # type: ignore[assignment]
 
 try:
+    import gdr_market
+except ImportError:
+    gdr_market = None  # type: ignore[assignment]
+
+try:
     from station_market_intel import StationMarketIntel, optimize_manifest_with_market_data
 except ImportError:
     StationMarketIntel = None  # type: ignore[assignment]
@@ -112,7 +117,7 @@ except ImportError:
     webview = None
 
 APP_TITLE = "EDLogistics (WebView2)"
-APP_VERSION = "2.5.5"
+APP_VERSION = "2.5.6"
 RAVEN_COLONIAL_API_BASE = "https://ravencolonial.net"
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -4045,7 +4050,7 @@ HTML_UI = r"""<!DOCTYPE html>
     <h3>Stations &amp; Market Data</h3>
     <div class="modal-field" style="border-bottom:1px solid var(--border);padding-bottom:10px;margin-bottom:10px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-        <label style="margin:0;">Captured Market Stations (used automatically when available)</label>
+        <label style="margin:0;">Markets in your commanders' system (from the GDR and your own captures)</label>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
           <button type="button" class="btn btn-sm" onclick="scanStationMarketJournals()">Scan Journals / Market.json</button>
           <button type="button" class="btn btn-sm" onclick="clearStationMarketCache()">Clear Market Cache</button>
@@ -4053,10 +4058,10 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
       <div id="stations-market-status" class="card-sub" style="margin-bottom:6px;"></div>
       <div id="captured-stations-list" style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;padding:6px;display:flex;flex-direction:column;gap:4px;background:var(--bg);"></div>
-      <span class="card-sub" style="margin-top:4px;display:block;">Slide toward Max for higher priority (default middle). Stations are sorted by proximity to your Commander. Check Exclude to skip a station.</span>
+      <span class="card-sub" style="margin-top:4px;display:block;">Slide toward Max for higher priority (default middle). A market outside the system is listed only when the manifest needs it for something the system does not sell. Check Exclude to skip a station.</span>
     </div>
     <div class="modal-field">
-      <label style="margin-bottom:6px;">Manual Fallback Stations &amp; Economies (used when no market data is captured)</label>
+      <label style="margin-bottom:6px;">Manual Fallback Stations &amp; Economies (used when there is no market data)</label>
       <div id="stations-list" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;"></div>
       <button class="btn" onclick="addStationRow()">+ Add Station</button>
     </div>
@@ -8041,7 +8046,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const el = document.getElementById("captured-stations-list");
     if (!el) return;
     if (!capturedStationsData.length) {
-      el.innerHTML = `<div class="card-sub" style="padding:6px;">No station market data captured yet. Dock at a station with EDLogistics running or click <strong>Scan Journals / Market.json</strong>.</div>`;
+      el.innerHTML = `<div class="card-sub" style="padding:6px;">No market data for this system yet. Generate a manifest, dock at a station with EDLogistics running or click <strong>Scan Journals / Market.json</strong>.</div>`;
       return;
     }
     el.innerHTML = capturedStationsData.map(st => {
@@ -8051,7 +8056,9 @@ HTML_UI = r"""<!DOCTYPE html>
       const excluded = (pCfg.excluded !== undefined) ? !!pCfg.excluded : !!st.excluded;
       const distStr = (st.dist_from_star_ls !== null && st.dist_from_star_ls !== undefined) ? `${Math.round(Number(st.dist_from_star_ls))} Ls` : "? Ls";
       const typeTag = st.is_ground ? "Ground" : "Orbital";
-      const stockTag = st.commodity_count > 0 ? `${st.commodity_count} items` : "No Market.json";
+      const stockTag = st.outside
+        ? `OUTSIDE SYSTEM (${Math.round(Number(st.dist_ly || 0))} ly), for: ${(st.offers || []).join(", ")}`
+        : (st.commodity_count > 0 ? `${st.commodity_count} items` : "No Market.json");
       return `
         <div class="captured-station-row" data-mid="${escAttr(mid)}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 6px;border-bottom:1px solid rgba(255,255,255,0.04);font-size:12px;">
           <div style="flex:1;min-width:0;">
@@ -8495,7 +8502,8 @@ HTML_UI = r"""<!DOCTYPE html>
   function pluginThemeVars() {
     const style = getComputedStyle(document.body);
     const vars = {};
-    ["--bg-main", "--bg-panel", "--bg-card", "--bg-btn", "--bg-btn-hover", "--bg-select", "--accent", "--border", "--fg-primary", "--fg-muted"]
+    ["--bg-main", "--bg-panel", "--bg-card", "--bg-btn", "--bg-btn-hover", "--bg-select", "--accent", "--accent-fg", "--border", "--fg-primary", "--fg-muted",
+     "--fg-ok", "--fg-warn", "--fg-danger"]
       .forEach(name => { vars[name] = style.getPropertyValue(name).trim(); });
     return vars;
   }
@@ -9564,6 +9572,9 @@ HTML_UI = r"""<!DOCTYPE html>
       const chk = btn.querySelector(".theme-check");
       if (chk) chk.style.display = isSelected ? "inline" : "none";
     });
+    document.querySelectorAll('.tab-content[id^="tab-plugin-"] iframe').forEach((frame) => {
+      frame.contentWindow?.postMessage({ edl: "theme", vars: pluginThemeVars() }, "*");
+    });
     if (persist && window.pywebview && window.pywebview.api && window.pywebview.api.set_ui_theme) {
       window.pywebview.api.set_ui_theme(normalized).catch(() => {});
     }
@@ -10355,7 +10366,7 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   async function deleteLoadMission(missionId, missionName) {
-    const ok = await appConfirm(`Delete loading mission "${missionName || missionId}" from Raven Colonial?`, "Delete Loading Mission");
+    const ok = await showAppConfirm(`Delete loading mission "${missionName || missionId}" from Raven Colonial?`, "Delete Loading Mission");
     if (!ok) return;
     if (!(window.pywebview && window.pywebview.api && window.pywebview.api.delete_load_mission)) return;
     const res = await window.pywebview.api.delete_load_mission(missionId);
@@ -10778,7 +10789,7 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   async function deleteSavedPlannerPlan(planName) {
-    const ok = await appConfirm(`Delete saved plan "${planName}"?`, "Delete Saved Plan");
+    const ok = await showAppConfirm(`Delete saved plan "${planName}"?`, "Delete Saved Plan");
     if (!ok) return;
     if (!(window.pywebview && window.pywebview.api && window.pywebview.api.delete_named_planner_plan)) return;
     await window.pywebview.api.delete_named_planner_plan(planName);
@@ -17792,7 +17803,11 @@ class WebView2Api:
         seeded_cargo_dirs = set()
         latest_logs = {}  # folder -> (listed at, files)
         nav_polled = 0.0
+        targets_checked = time.time() - 45.0  # first look 15 s after start, then every minute
         while not self._stop_event.is_set():
+            if time.time() - targets_checked >= 60.0:
+                targets_checked = time.time()
+                self._send_carrier_targets()
             for folder in self._get_journal_dirs():
                 try:
                     # The file list is refreshed every 2 s, the newest file is read twice a second
@@ -20011,6 +20026,17 @@ class WebView2Api:
             logger.debug("GDR body list for %s not available: %s", address, exc)
             return []
 
+    def _send_carrier_targets(self):
+        """Carriers linked to loading missions: what each should have on board (spec entry 23)."""
+        try:
+            with self.lock:
+                missions = [dict(m) for m in (self.user_config.get("dispatch_load_missions") or [])
+                            if isinstance(m, dict)]
+            for (address, name), entries in gdr_places.mission_targets(missions).items():
+                self._send_places(address, name, f"targets-{address}", {"app": entries})
+        except Exception as exc:
+            logger.warning("Could not queue carrier targets for the GDR: %s", exc)
+
     def _send_planner_places(self, plan):
         try:
             address = int(plan.get("system_address") or 0)
@@ -20019,9 +20045,6 @@ class WebView2Api:
             entry = gdr_places.plan_entry(plan)
             if entry:
                 lists["plans"] = [entry]
-            targets = gdr_places.carrier_targets(plan)
-            if targets:
-                lists["app"] = targets
             if lists:
                 self._send_places(address, name, f"planner-{address}", lists)
         except Exception as exc:
@@ -23064,10 +23087,19 @@ class WebView2Api:
             prios = dict((self.user_config.get("logistics") or {}).get("station_priorities") or {})
         if getattr(self, "_market_intel", None) is None:
             return {"stations": [], "station_priorities": prios}
+        captured = self._market_intel.get_captured_stations(prios)
+        location = self._market_intel.get_latest_commander_location()
+        system = str(location.get("system") or "")
+        market = self._gdr_market()
+        if market is not None and system:
+            try:
+                captured = market.listed_stations(system, captured)
+            except Exception as exc:
+                logger.warning("Could not list GDR markets for %s: %s", system, exc)
         return {
-            "stations": self._market_intel.get_captured_stations(prios),
+            "stations": captured,
             "station_priorities": prios,
-            "cmdr_location": self._market_intel.get_latest_commander_location(),
+            "cmdr_location": location,
         }
 
     def save_station_priorities(self, priorities):
@@ -23082,7 +23114,10 @@ class WebView2Api:
                     p = 50
                 cleaned[str(k)] = {"priority": p, "excluded": bool(v.get("excluded", False))}
         with self.lock:
-            self.user_config.setdefault("logistics", {})["station_priorities"] = cleaned
+            logistics = self.user_config.setdefault("logistics", {})
+            # only the listed markets are sent back, so keep the settings of the others
+            cleaned = {**(logistics.get("station_priorities") or {}), **cleaned}
+            logistics["station_priorities"] = cleaned
             self._save_user_config()
         logger.info("Saved station override priorities (%d entries)", len(cleaned))
         return {"ok": True, "station_priorities": cleaned}
@@ -23492,6 +23527,27 @@ class WebView2Api:
 
         return grouped_entries, pack_source
 
+    def _gdr_market(self):
+        if gdr_market is None:
+            return None
+        if getattr(self, "_gdr_market_client", None) is None:
+            self._gdr_market_client = gdr_market.GdrMarket(
+                lambda: str(self.user_config.get("ananke_api_key") or "").strip(),
+                f"EDLogistics/{APP_VERSION}",
+            )
+        return self._gdr_market_client
+
+    def _prefetch_markets(self, commodities):
+        """Fetch GDR offers before taking the lock, so repacking does not wait on the network."""
+        market = self._gdr_market()
+        intel = getattr(self, "_market_intel", None)
+        if market is None or intel is None:
+            return
+        try:
+            market.prefetch(commodities, str(intel.get_latest_commander_location().get("system") or ""))
+        except Exception as exc:
+            logger.debug("GDR market prefetch failed: %s", exc)
+
     def _pack_manifest_items(self, items: list, rc_data: dict, stations: list, ship_caps: list) -> dict:
         if not items:
             has_market = bool(getattr(self, "_market_intel", None) is not None and getattr(self._market_intel, "stations", None))
@@ -23515,6 +23571,17 @@ class WebView2Api:
                 carrier_last_systems=last_sys,
                 carrier_last_bodies=last_body,
             )
+            cmdr_system = str(self._market_intel.get_latest_commander_location().get("system") or "")
+            market = self._gdr_market()
+            if market is not None and cmdr_system:
+                try:
+                    market_stations = market.select(
+                        items, cmdr_system, market_stations, station_prios,
+                        max(int(c) for c in (ship_caps or [1320])),
+                        any(str(s.get("name") or "").strip() for s in stations or []),
+                    )
+                except Exception as exc:
+                    logger.warning("GDR market lookup failed, using captured markets: %s", exc)
             return optimize_manifest_with_market_data(
                 items,
                 market_stations,
@@ -23604,6 +23671,11 @@ class WebView2Api:
                 rc_data, local_cmdrs, assigned_filter=assigned_filter, exclude_commodities=excluded_other_assigned
             )
             live_meta = _extract_carrier_live_meta(rc_data, local_cmdrs, own_cmdrs=own_cmdrs)
+            self._prefetch_markets([
+                {"key": (item_meta.get(ck) or {}).get("key") or ck,
+                 "commodity": (item_meta.get(ck) or {}).get("commodity") or ck}
+                for ck, qty in new_ext.items() if int(qty or 0) > 0
+            ])
 
             with self.lock:
                 if not self.manifest_entries:

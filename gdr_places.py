@@ -56,22 +56,25 @@ def plan_entry(plan: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def carrier_targets(plan: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """What each assigned carrier of the load plan should have on board."""
-    out = []
-    for slot in plan.get("slots") or []:
-        callsign = str(slot.get("callsign") or "").strip()
-        if not callsign:
+def mission_targets(missions: List[Dict[str, Any]]) -> Dict[tuple, List[Dict[str, Any]]]:
+    """What each carrier linked to a loading mission should have on board, grouped by system."""
+    totals: Dict[tuple, Dict[str, int]] = {}
+    for mission in missions or []:
+        market = _body(mission.get("linked_market_id"))
+        address = _body(mission.get("system_address"))
+        name = str(mission.get("system_name") or "").strip()
+        if mission.get("status") == "deployed" or not market or not address or not name:
             continue
-        totals: Dict[str, int] = {}
-        for build in slot.get("builds") or []:
-            for commodity, amount in (build.get("commodities") or {}).items():
-                if int(amount or 0) > 0:
-                    totals[commodity] = totals.get(commodity, 0) + int(amount)
-        if totals:
-            out.append({
-                "kind": "carrier_target", "callsign": callsign,
-                "items": [{"name": n, "count": c} for n, c in sorted(totals.items())],
+        items = totals.setdefault((address, name, market), {})
+        for commodity, amount in (mission.get("commodities") or {}).items():
+            if int(amount or 0) > 0:
+                items[commodity] = items.get(commodity, 0) + int(amount)
+    out: Dict[tuple, List[Dict[str, Any]]] = {}
+    for (address, name, market), items in sorted(totals.items()):
+        if items:
+            out.setdefault((address, name), []).append({
+                "kind": "carrier_target", "marketId": market,
+                "items": [{"name": n, "count": c} for n, c in sorted(items.items())],
             })
     return out
 

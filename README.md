@@ -1,4 +1,4 @@
-# EDLogistics v2.5.5 — Live Carrier Jumps & Colonization Suite
+# EDLogistics v2.5.6 — Live Carrier Jumps & Colonization Suite
 
 A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with Microsoft Edge WebView2. Monitor Fleet Carrier and Squadron Carrier jump timers in real time, coordinate Galtean Dispatch or Local Dispatch operations, run multi-carrier Group Ops on Atlas/GDR, plan multi-carrier colonization loads, plot Neutron and Colonization routes, and manage hauling manifests, system builds, System View, and Nexus chains with Raven Colonial, Ananke/Atlas, EDDN, and EDSM integration.
 
@@ -50,7 +50,7 @@ A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with M
 1. **Operating System**: Windows 10 or Windows 11 (64-bit).
 2. **Microsoft Edge WebView2 Runtime**: Pre-installed on Windows 11 and most Windows 10 systems. If the app does not open, install the **Evergreen Standalone Installer** from Microsoft's WebView2 Runtime download page.
 3. **Extract the Archive**:
-   - Extract the entire `EDLogistics-v2.5.5.zip` folder to a **writable** location (for example, `C:\Games\EDLogistics\` or your Desktop).
+   - Extract the entire `EDLogistics-v2.5.6.zip` folder to a **writable** location (for example, `C:\Games\EDLogistics\` or your Desktop).
    - If you extract into a read-only location such as `C:\Program Files\`, EDLogistics automatically stores settings and logs in `%LOCALAPPDATA%\EDLogistics\`.
 4. **Launch**:
    - Double-click `EDLogistics.exe`.
@@ -93,7 +93,7 @@ A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with M
 ## Tab 2 — Colonization Suite
 
 1. **Carrier Load**:
-   - Click **Setup** to open **Stations & Market Data**: scan journals/`Market.json` for **Captured Market Stations** (sorted by CMDR proximity, with `1`–`100` priority sliders and **Exclude** toggles), or configure **Manual Fallback Stations & Economies**.
+   - Click **Setup** to open **Stations & Market Data**. It lists the markets in your commanders' system, taken from the GDR (with your Atlas key) and your own captured markets, with `1`–`100` priority sliders and **Exclude** toggles. Manifests buy in that system, closest first within your priorities; a market outside it is used and listed only for commodities the system does not sell. **Manual Fallback Stations & Economies** are used when there is no market data.
    - Paste a Raven Colonial link into **Raven Colonial URL:** and click **Generate Manifest** to build an optimized multi-ship, multi-trip hauling plan with live **Picked Up**, **Under**, **Over**, and **Delivered** highlights, inline editing, **Export CSV**, and **Clear Manifest**.
 2. **System Build**:
    - Paste a Raven Colonial build link (`#build=...`) and click **Load / Refresh** to monitor remaining commodities, linked Fleet Carriers, **In-Flight (t)** ship cargo, and **Link Commanders** / **Link Defaults**.
