@@ -1,4 +1,4 @@
-# EDLogistics v2.5.4 — Live Carrier Jumps & Colonization Suite
+# EDLogistics v2.5.5 — Live Carrier Jumps & Colonization Suite
 
 A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with Microsoft Edge WebView2. Monitor Fleet Carrier and Squadron Carrier jump timers in real time, coordinate Galtean Dispatch or Local Dispatch operations, run multi-carrier Group Ops on Atlas/GDR, plan multi-carrier colonization loads, plot Neutron and Colonization routes, and manage hauling manifests, system builds, System View, and Nexus chains with Raven Colonial, Ananke/Atlas, EDDN, and EDSM integration.
 
@@ -7,6 +7,14 @@ A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with M
 ---
 
 ## What's New in This Release
+
+- **Plugin tabs**: a plugin can add its own tab, call its own code from it, and use your Raven Colonial commanders. See [PLUGINS.md](PLUGINS.md).
+- **Ignore commanders**: choose in **`☰ → Setup`** which commanders are sent to Atlas / GDR. A bar appears when your key does not cover one.
+- **Slot counts**: enter what you read in the system map under **System View → Slot counts**.
+- **Load plans** from the planner and sites registered from the app are sent to the GDR, visible to you.
+- The app no longer limits how fast it sends below what the server allows.
+
+### 2.5.4
 
 **Updating from 2.5.2 or 2.5.3:** Update & Restart does not work in those versions. Download this release from GitHub by hand, once, and extract it over your old folder. Your settings are kept.
 
@@ -42,7 +50,7 @@ A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with M
 1. **Operating System**: Windows 10 or Windows 11 (64-bit).
 2. **Microsoft Edge WebView2 Runtime**: Pre-installed on Windows 11 and most Windows 10 systems. If the app does not open, install the **Evergreen Standalone Installer** from Microsoft's WebView2 Runtime download page.
 3. **Extract the Archive**:
-   - Extract the entire `EDLogistics-v2.5.4.zip` folder to a **writable** location (for example, `C:\Games\EDLogistics\` or your Desktop).
+   - Extract the entire `EDLogistics-v2.5.5.zip` folder to a **writable** location (for example, `C:\Games\EDLogistics\` or your Desktop).
    - If you extract into a read-only location such as `C:\Program Files\`, EDLogistics automatically stores settings and logs in `%LOCALAPPDATA%\EDLogistics\`.
 4. **Launch**:
    - Double-click `EDLogistics.exe`.

@@ -1,8 +1,9 @@
-"""Third-party plugins for EDLogistics (plugin API version 1). See PLUGINS.md.
+"""Third-party plugins for EDLogistics (plugin API version 2). See PLUGINS.md.
 
 A plugin is a folder in ``plugins\\`` holding ``plugin.py`` and, optionally, ``plugin.json``.
-Its code is only imported once the user has enabled it. All hooks run on one plugin thread,
-so a slow plugin delays other plugins but never the app.
+Its code is only imported once the user has enabled it. The hooks run on one plugin thread, so a
+slow plugin delays other plugins but never the app. ``plugin_call`` (from the plugin's own tab)
+runs on a thread of its own.
 """
 
 from __future__ import annotations
@@ -17,9 +18,10 @@ import sys
 import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-API_VERSION = 1
+API_VERSION = 2
 MAX_PENDING = 10000   # journal lines waiting for plugins
 MAX_ERRORS = 20       # a plugin that keeps failing is switched off until restart
+MAX_TAB_TITLE = 24
 
 logger = logging.getLogger("EDLogisticsWebView2.Plugins")
 
@@ -27,16 +29,37 @@ logger = logging.getLogger("EDLogisticsWebView2.Plugins")
 class PluginContext:
     """What a plugin is given in plugin_start()."""
 
-    def __init__(self, plugin_id: str, app_version: str, plugin_dir: str, data_dir: str):
+    def __init__(self, plugin_id: str, app_version: str, plugin_dir: str, data_dir: str,
+                 services: Optional[Dict[str, Callable[..., Any]]] = None):
+        self._services = services or {}
         self.api_version = API_VERSION
         self.app_version = app_version
         self.plugin_dir = plugin_dir
         self.data_dir = data_dir
         self.logger = logging.getLogger(f"EDLogisticsWebView2.Plugins.{plugin_id}")
 
+    # ---- Raven Colonial -----------------------------------------------------------
+    def _service(self, name: str) -> Callable[..., Any]:
+        if name not in self._services:
+            raise RuntimeError(f"{name} is not available in this version of EDLogistics")
+        return self._services[name]
+
+    def raven_commanders(self) -> List[Dict[str, str]]:
+        """[{"name": ..., "key": ...}] as entered in Setup."""
+        return self._service("raven_commanders")()
+
+    def fetch_ravencolonial_build(self, url_or_id: str, commander: str = "") -> dict:
+        return self._service("fetch_ravencolonial_build")(url_or_id, commander)
+
+    def link_ravencolonial_commander(self, url_or_id: str, commander: str, unlink: bool = False) -> dict:
+        return self._service("link_ravencolonial_commander")(url_or_id, commander, unlink)
+
 
 class PluginManager:
-    def __init__(self, app_version: str, plugins_dir: str, enabled: Iterable[str] = ()):
+    def __init__(self, app_version: str, plugins_dir: str, enabled: Iterable[str] = (),
+                 services: Optional[Dict[str, Callable[..., Any]]] = None):
+        self.services = dict(services or {})
+        self._tabs: Dict[str, Dict[str, str]] = {}
         self.app_version = app_version
         self.plugins_dir = plugins_dir
         self.enabled = {str(x) for x in enabled or ()}
@@ -74,6 +97,38 @@ class PluginManager:
         else:
             self.enabled.discard(plugin_id)
             self._post(lambda: self._unload(plugin_id))
+
+    def tabs(self) -> List[Dict[str, str]]:
+        return [dict(tab, id=plugin_id) for plugin_id, tab in sorted(self._tabs.items())]
+
+    def call(self, plugin_id: str, action: str, data: Any = None) -> Dict[str, Any]:
+        """A plugin's tab calling its own plugin. Runs on the caller's thread, not the plugin thread."""
+        module = self._loaded.get(plugin_id)
+        hook = getattr(module, "plugin_call", None)
+        if hook is None:
+            return {"ok": False, "error": "This plugin is not running or takes no calls."}
+        try:
+            result = hook(str(action), data)
+            json.dumps(result)  # must be able to reach the page
+            return {"ok": True, "result": result}
+        except BaseException as exc:
+            logger.warning("Plugin %s failed on call %r", plugin_id, action, exc_info=True)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def _read_tab(self, plugin_id: str, module: Any) -> None:
+        hook = getattr(module, "plugin_tab", None)
+        if hook is None:
+            return
+        try:
+            tab = hook()
+            title = str(tab.get("title") or "").strip()[:MAX_TAB_TITLE]
+            if not title:
+                raise ValueError("plugin_tab() needs a title")
+            self._tabs[plugin_id] = {"title": title, **{k: str(tab.get(k) or "") for k in ("html", "css", "js")}}
+            logger.info("Plugin %s added the tab %s", plugin_id, title)
+        except BaseException as exc:
+            self._errors[plugin_id] = f"Tab failed: {type(exc).__name__}: {exc}"
+            logger.warning("Plugin %s could not add its tab", plugin_id, exc_info=True)
 
     def list_plugins(self) -> List[Dict[str, Any]]:
         out = []
@@ -168,8 +223,9 @@ class PluginManager:
             data_dir = os.path.join(folder, "data")
             os.makedirs(data_dir, exist_ok=True)
             if hasattr(module, "plugin_start"):
-                module.plugin_start(PluginContext(plugin_id, self.app_version, folder, data_dir))
+                module.plugin_start(PluginContext(plugin_id, self.app_version, folder, data_dir, self.services))
             self._loaded[plugin_id] = module
+            self._read_tab(plugin_id, module)
             logger.info("Plugin loaded: %s %s", plugin_id, meta.get("version") or "")
         except BaseException as exc:
             self._errors[plugin_id] = f"Failed to start: {type(exc).__name__}: {exc}"
@@ -177,6 +233,7 @@ class PluginManager:
 
     def _unload(self, plugin_id: str) -> None:
         module = self._loaded.pop(plugin_id, None)
+        self._tabs.pop(plugin_id, None)
         if module is None:
             return
         try:

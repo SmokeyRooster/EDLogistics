@@ -1,6 +1,7 @@
 # Writing plugins for EDLogistics
 
-Plugin API version 1. Plugins are written in Python.
+Plugin API version 2 (EDLogistics 2.5.5 and later). Plugins are written in Python. Plugins written for
+version 1 keep working.
 
 ## Folder layout
 
@@ -25,13 +26,13 @@ After changing a plugin's code, restart EDLogistics.
   "version": "1.0",
   "author": "Your name",
   "description": "Counts your jumps.",
-  "api_version": 1
+  "api_version": 2
 }
 ```
 
 ## Hooks
 
-All three are optional.
+These are optional, as are `plugin_tab` and `plugin_call` below.
 
 ```python
 def plugin_start(context):
@@ -61,9 +62,58 @@ def plugin_stop():
 **Check `is_live`** before doing anything that should happen once, such as playing a sound or
 sending something. The same line can arrive again after a restart or a rescan.
 
+## Your own tab
+
+Return one from `plugin_tab()`, which is called once, after `plugin_start`:
+
+```python
+def plugin_tab():
+    return {"title": "Launcher", "html": "...", "css": "...", "js": "..."}
+```
+
+`title` is required (24 characters at most). `html` is the content of the page body.
+
+The tab runs in its own sandboxed frame, so its styles and scripts cannot touch the app or other
+plugins. That also means:
+
+- `pywebview.api` is not there. Use `edl.call(action, data)`.
+- There is no `localStorage` or cookies: keep data in `context.data_dir` through `plugin_call`.
+- Put scripts and styles in `js` and `css`; the frame cannot load files from your folder.
+- The app's theme colours are available as CSS variables: `--bg-main`, `--bg-panel`, `--bg-card`,
+  `--bg-btn`, `--accent`, `--border`, `--fg-primary`, `--fg-muted`.
+
+## Calls from your tab
+
+```js
+const result = await edl.call("launch", { program: "edmc" });
+```
+
+```python
+def plugin_call(action, data):
+    ...
+    return {"started": True}   # anything that can be written as JSON
+```
+
+A call reaches only your own plugin. An exception rejects the promise in the page. Each call runs
+on a thread of its own, so a slow program launch holds nothing else up, but two calls can run at
+the same time: protect shared files and variables with a lock.
+
+## Raven Colonial
+
+On `context`:
+
+| Call | What it does |
+|---|---|
+| `raven_commanders()` | `[{"name": ..., "key": ...}]` for the commanders and keys entered in Setup |
+| `fetch_ravencolonial_build(url_or_id, commander="")` | The build, with the key filled in for you |
+| `link_ravencolonial_commander(url_or_id, commander, unlink=False)` | Link or unlink a commander on a build |
+
+Both raise an exception on failure. You do not need to copy or store the keys. Never log them or
+send them anywhere but Raven Colonial.
+
 ## Rules
 
-- All plugins share one thread. Return quickly; start your own thread for network or slow work.
+- The hooks other than `plugin_call` share one thread. Return quickly; start your own thread for slow work.
 - An exception is logged and shown in Setup. After 20 errors the plugin is stopped until restart.
 - You can import your own files with relative imports (`from . import helper`).
 - The released app is a packaged `.exe`. Only modules packaged with it can be imported, so
@@ -79,4 +129,5 @@ Only switch on plugins from people you trust.
 
 ## Example
 
-See `examples\plugins\jump_counter`. Copy that folder into `plugins\`.
+`examples\plugins\jump_counter` reads journal lines. `examples\plugins\launcher_demo` has a tab,
+calls and Raven Colonial. Copy a folder into `plugins\`.

@@ -117,6 +117,13 @@ class HeartbeatEngine:
         self.last_result: str = "not started"
 
     # -- state fed from the journal ----------------------------------------
+    def forget(self) -> None:
+        """The commander playing is ignored: report nothing about them."""
+        with self._lock:
+            self._cmdr_logged_in = False
+            self._system = None
+            self._system_id64 = None
+
     def on_journal_event(self, ev: Dict[str, Any]) -> None:
         name = ev.get("event")
         with self._lock:

@@ -1,4 +1,4 @@
-# EDLogistics v2.5.4 — User Guide
+# EDLogistics v2.5.5 — User Guide
 
 Welcome to **EDLogistics**, a GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with Microsoft Edge WebView2. This guide walks you through installation, initial setup, auto-updates, Themes, Community Data Sync, Fleet Management (Dashboard & Dispatch), Carrier Load Mission Planner, Colonization Suite (Carrier Load, System Build, System View, Nexus, Group Op), Navigation (Colonization & Neutron), and troubleshooting.
 
@@ -11,12 +11,12 @@ Welcome to **EDLogistics**, a GPU-accelerated Windows desktop dashboard for **El
 - **WebView2 Runtime**: Pre-installed on Windows 11 and most Windows 10 systems. If EDLogistics does not open, install the **Evergreen Standalone Installer** from Microsoft's WebView2 Runtime download page.
 
 ### Extracting & Unblocking
-1. Download `EDLogistics-v2.5.4.zip`.
+1. Download `EDLogistics-v2.5.5.zip`.
 2. **Unblock the archive** (recommended before extracting so Windows does not block `.dll` files):
-   - Right-click `EDLogistics-v2.5.4.zip` → **Properties** → check **Unblock** → **Apply**, **or**
+   - Right-click `EDLogistics-v2.5.5.zip` → **Properties** → check **Unblock** → **Apply**, **or**
    - Run in PowerShell:
      ```powershell
-     Unblock-File .\EDLogistics-v2.5.4.zip
+     Unblock-File .\EDLogistics-v2.5.5.zip
      ```
 3. Extract the entire folder to a **writable** location (e.g., `C:\Games\EDLogistics\` or your Desktop).
    - *Note*: If you extract into a read-only folder such as `C:\Program Files\`, EDLogistics automatically stores settings and logs in `%LOCALAPPDATA%\EDLogistics\`.
@@ -59,7 +59,10 @@ Click the **`☰`** menu in the top-right bar and open **Setup** to configure yo
    - Set your Discord User ID (via **`☰ → Set Discord User ID`** or Setup) so the `/addscore` bottom bar can generate ready-to-paste Discord commands.
 8. **Themes (`☰`)**:
    - Choose from 5 persistent themes in the **`☰`** menu: **Default**, **Piracy**, **Miner**, **Combat**, and **Emissary**. All tabs, tables, and modals adapt to your selected theme.
-9. **Plugins** *(optional)*:
+9. **Commanders sent to Atlas / GDR**:
+   - Every commander found in your journals is set to **Send**. Set one to **Ignore** and nothing is sent to Atlas or the GDR for them. EDDN, EDSM and Raven Colonial are not affected.
+   - If your key does not cover a commander, a bar at the top offers **Ignore this commander** or **Use another key**.
+10. **Plugins** *(optional)*:
    - Copy a plugin's folder into the `plugins` folder (**Open Plugins Folder**), click **Refresh**, and tick it.
    - A plugin is a program made by someone else. It can read your files, including your API keys, and use the network. Only switch on plugins from people you trust.
    - Writing one is described in `PLUGINS.md`.
@@ -120,6 +123,8 @@ Each compact carrier card displays:
    - Organizers with an **Atlas API Key** can use **Create Op** (with Raven Colonial prefill) and the **Admin Panel** (lease/pack settings, targets, carrier tiers, **Raven Colonial Import**, test-op reset, and assignment release/reassign).
 5. **`/addscore` Bottom Bar**:
    - Select a time window (`1h`, `6h`, `12h`, `24h`, `7d`) to tally deliveries and copy `/addscore`.
+
+**Slot counts (System View)**: open **Slot counts** under the site table, type the numbers you read in the game's system map and click **Save Slot Counts**. Leave a box empty if you did not look. With **Enable Ananke / Atlas Ingest** on, they are sent to the GDR under your name.
 
 ---
 

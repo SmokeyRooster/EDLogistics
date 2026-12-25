@@ -44,8 +44,7 @@ PLACES_URL = BASE_URL + "/api/enhanced/places"
 SEND_COMMANDER_HEADERS = True
 
 HEALTH_TTL_S = 600.0
-SEND_GAP_S = 1.0            # at most one request a second for each commander
-KEY_RATE_PER_S = 5          # and five a second for one key
+SEND_GAP_S = 0.1            # one request at a time for each commander, as fast as lines come
 BATCH_DELAY_S = 0.1         # lines written in the same moment go together
 FRESH_S = 60.0              # lines this young go before any backlog
 CONSENT_TTL_S = 600.0
@@ -219,6 +218,8 @@ class EnhancedIngest:
         self.queues: Dict[str, List[Dict[str, Any]]] = {}       # per FID (live / <30d)
         self.import_queues: Dict[str, List[Dict[str, Any]]] = {} # per FID (>30d)
         self.cmdr_by_fid: Dict[str, str] = {}
+        self.ignored: Set[str] = set()              # FIDs the user does not want sent
+        self.ignored_files: Dict[str, str] = {}     # journal skipped for an ignored FID -> that FID
         self.imported_files: Set[str] = set()
         self.consent_by_fid: Dict[str, Any] = {}
         self.blocked: Dict[str, float] = {}
@@ -238,7 +239,6 @@ class EnhancedIngest:
         self._thread: Optional[threading.Thread] = None
         self._busy: Set[str] = set()
         self._last_send: Dict[str, float] = {}
-        self._sends: List[float] = []
         # ("live"|"import", fid) -> {"suspect": n, "limit": n} while narrowing down a refused request
         self.probe: Dict[Tuple[str, str], Dict[str, int]] = {}
 
@@ -287,6 +287,7 @@ class EnhancedIngest:
     def update_config(self, cfg: Dict[str, Any]) -> None:
         with self.lock:
             self.cfg = dict(cfg or {})
+            self._apply_ignored(self.cfg.get("ignored_commanders") or {})
             for d in (self.cfg.get("journal_dirs") or []):
                 ds = str(d or "").strip()
                 if ds:
@@ -313,6 +314,54 @@ class EnhancedIngest:
                     self.status["last_error"] = ""
                     self._wake.set()
 
+    # ---- ignored commanders ------------------------------------------------------
+    def _apply_ignored(self, mapping: Dict[str, str]) -> None:
+        ignored = {str(f) for f in mapping}
+        # Journals skipped for somebody who is back on "Send" are read again
+        for path, fid in list(self.ignored_files.items()):
+            if fid not in ignored:
+                del self.ignored_files[path]
+                self.imported_files.discard(path)
+                self.dirty = True
+        if ignored == self.ignored:
+            return
+        self.ignored = ignored
+        for fid in ignored:
+            self.blocked.pop(fid, None)
+            self.not_linked.discard(fid)
+            self.consent_by_fid.pop(fid, None)
+            self.live_last_known.pop(fid, None)
+            self.probe.pop(("live", fid), None)
+            self.probe.pop(("import", fid), None)
+        for folder, (fid, _) in list(self._folder_cmdr.items()):
+            if fid in ignored:
+                del self._folder_cmdr[folder]
+        if self.live_fid in ignored:
+            self.live_fid = self.live_cmdr = ""
+            self.live_buffer = []
+            self.live_active = False
+        self.status["last_error"] = ""
+        self._wake.set()
+        logger.info("Enhanced ingest: ignoring %d commander(s): %s", len(ignored), sorted(ignored))
+
+    def waiting_lines(self, fid: str) -> int:
+        with self.lock:
+            return len(self.queues.get(fid, [])) + len(self.import_queues.get(fid, []))
+
+    def delete_waiting(self, fid: str) -> int:
+        """Drop an ignored commander's queued lines. Their journals are read again after "Send"."""
+        with self.lock:
+            if fid not in self.ignored:
+                return 0
+            gone = self.queues.pop(fid, []) + self.import_queues.pop(fid, [])
+            for item in gone:
+                if item.get("_file"):
+                    self.ignored_files[item["_file"]] = fid
+            self.dirty = True
+            self._save()
+        logger.info("Enhanced ingest: deleted %d waiting line(s) of ignored commander %s", len(gone), fid)
+        return len(gone)
+
     def _feature_enabled(self) -> bool:
         """On for everyone with a key, unless switched off."""
         choice = self.cfg.get("enhanced_enabled")
@@ -335,6 +384,7 @@ class EnhancedIngest:
             self.import_queues = {str(k): list(v) for k, v in (data.get("import_queues") or {}).items()}
             self.cmdr_by_fid = dict(data.get("cmdr_by_fid") or {})
             self.imported_files = {str(x) for x in (data.get("imported_files") or []) if x}
+            self.ignored_files = {str(k): str(v) for k, v in (data.get("ignored_files") or {}).items()}
             total = sum(len(v) for v in self.queues.values()) + sum(len(v) for v in self.import_queues.values())
             logger.info("Enhanced ingest: loaded %d queued event(s) from disk", total)
         except Exception as exc:
@@ -350,6 +400,7 @@ class EnhancedIngest:
                 "import_queues": self.import_queues,
                 "cmdr_by_fid": self.cmdr_by_fid,
                 "imported_files": sorted(self.imported_files),
+                "ignored_files": self.ignored_files,
             }
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, separators=(",", ":"))
@@ -444,7 +495,7 @@ class EnhancedIngest:
 
     # ---- refused requests --------------------------------------------------------
     def _line_limit(self, kind: str, fid: str) -> int:
-        max_lines = min(int(self.health.get("maxLines") or DEFAULT_MAX_LINES), DEFAULT_MAX_LINES)
+        max_lines = int(self.health.get("maxLines") or DEFAULT_MAX_LINES)  # the server's number, no cap of ours
         probe = self.probe.get((kind, fid))
         return max(1, min(max_lines, probe["limit"])) if probe else max_lines
 
@@ -543,6 +594,11 @@ class EnhancedIngest:
                 return
 
             fid, cmdr = ctx["fid"], ctx["cmdr"]
+            if fid and fid in self.ignored:
+                self._pre_fid.pop(journal_path, None)
+                if folder:
+                    self._folder_cmdr.pop(os.path.normpath(folder), None)
+                return
             if not fid:
                 # Fileheader and the like come before the commander: hold them until it is known
                 held = self._pre_fid.setdefault(journal_path, [])
@@ -747,6 +803,8 @@ class EnhancedIngest:
         return not self.key_without_commander(key)
 
     def _refresh_consent(self, key: str, fid: str, cmdr: str) -> Optional[Set[str]]:
+        if fid in self.ignored:
+            return None
         hit = self.consent_by_fid.get(fid)
         if hit and time.time() - hit[1] < CONSENT_TTL_S:
             return hit[0]
@@ -920,12 +978,12 @@ class EnhancedIngest:
             dirs = sorted(self.journal_dirs)
             done = set(self.imported_files)
             live_paths = set(self._live_paths)
-            done |= self._deferred
+            done |= self._deferred | set(self.ignored_files)
             # Files whose lines are still queued are not read again
             done |= {e["_file"] for q in list(self.queues.values()) + list(self.import_queues.values())
                      for e in q if e.get("_file")}
             sendable = sum(len(v) for qs in (self.queues, self.import_queues)
-                           for f, v in qs.items() if f not in self.not_linked)
+                           for f, v in qs.items() if f not in self.not_linked and f not in self.ignored)
             if sendable >= MAX_QUEUED:
                 logger.debug("Enhanced import: queue is full, reading pauses")
                 return False
@@ -1053,6 +1111,11 @@ class EnhancedIngest:
 
         with self.lock:
             self.dirty = True
+            for ignored_fid in [f for f in queued if f in self.ignored]:
+                del queued[ignored_fid]
+                self.ignored_files[target_path] = ignored_fid
+                if not queued:
+                    return True
             # An unlinked commander's queue is capped; the file is left for a later run
             if queued and all(f in self.not_linked and len(self.import_queues.get(f, [])) >= MAX_QUEUED
                               for f in queued):
@@ -1080,7 +1143,8 @@ class EnhancedIngest:
         def ready() -> List[str]:
             with self.lock:
                 return [f for f, q in self.import_queues.items()
-                        if any("_wait" not in e for e in q) and self.blocked.get(f, 0) <= now]
+                        if any("_wait" not in e for e in q) and self.blocked.get(f, 0) <= now
+                        and f not in self.ignored]
 
         fids = ready()
         if not fids and self._scan_next_old_journal():
@@ -1171,7 +1235,9 @@ class EnhancedIngest:
         """GET /api/enhanced/places (Entry 16): read back slots, facilities, plans, and app entries."""
         with self.lock:
             key = self._has_key()
-            target_fid = fid or self.live_fid or next(iter(self.cmdr_by_fid), "")
+            target_fid = fid or self.live_fid or next((f for f in self.cmdr_by_fid if f not in self.ignored), "")
+            if target_fid in self.ignored:
+                return {"ok": False, "error": "This commander is set to Ignore."}
             target_cmdr = cmdr or self.cmdr_by_fid.get(target_fid, "") or self.live_cmdr
         if not key:
             return {"ok": False, "error": "Not connected to the GDR. Paste your key from Atlas, My panel, API key."}
@@ -1275,16 +1341,12 @@ class EnhancedIngest:
                     or not self.health.get("superIngest", True)
                     or self.auth_fp == hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]):
                 return
-            self._sends = [t for t in self._sends if now - t < 1.0]
             for fid, queued in list(self.queues.items()):
-                if len(self._sends) >= KEY_RATE_PER_S:
-                    break
-                if (fid in self._busy or now - self._last_send.get(fid, 0.0) < SEND_GAP_S
+                if (fid in self.ignored or fid in self._busy or now - self._last_send.get(fid, 0.0) < SEND_GAP_S
                         or self.blocked.get(fid, 0) > now or not any("_wait" not in x for x in queued)):
                     continue
                 self._busy.add(fid)
                 self._last_send[fid] = now
-                self._sends.append(now)
                 threading.Thread(target=self._send_thread, args=(key, fid), daemon=True).start()
 
     def _send_thread(self, key: str, fid: str) -> None:
@@ -1303,7 +1365,8 @@ class EnhancedIngest:
             if now < self.next_try or self.auth_fp == hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]:
                 return
             candidates = [f for f, q_ in self.queues.items()
-                          if q_ and self.blocked.get(f, 0) <= now and (not only or f == only)]
+                          if q_ and f not in self.ignored and self.blocked.get(f, 0) <= now
+                          and (not only or f == only)]
             if not SEND_COMMANDER_HEADERS:
                 own = self._own_cmdr()
                 if not own:

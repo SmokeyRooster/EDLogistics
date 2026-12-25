@@ -5,6 +5,7 @@ import csv
 import ctypes
 import ctypes.wintypes as wintypes
 import glob
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -62,6 +63,8 @@ try:
 except ImportError:
     carrier_planner = None  # type: ignore[assignment]
 
+import gdr_places
+
 try:
     from group_op_sync import GroupOpSyncEngine
 except ImportError:
@@ -109,7 +112,7 @@ except ImportError:
     webview = None
 
 APP_TITLE = "EDLogistics (WebView2)"
-APP_VERSION = "2.5.4"
+APP_VERSION = "2.5.5"
 RAVEN_COLONIAL_API_BASE = "https://ravencolonial.net"
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -2002,6 +2005,8 @@ def fetch_ravencolonial_system_view(system_name_or_id: str, rc_cmdr: str = "", r
         "system_name": sys_name,
         "id64": sys_data.get("id64"),
         "architect": str(sys_data.get("architect") or "").strip(),
+        "bodies": [{"num": n, "name": body_map[n] or f"Body {n}"} for n in sorted(body_map)
+                   if "barycent" not in body_map[n].lower()],  # nothing can be built on a barycentre
         "builds": builds,
         "load_mission_projects": load_mission_projects,
         "active_count": sum(1 for b in builds if b["status"] == "active"),
@@ -3309,6 +3314,7 @@ HTML_UI = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="app">
+  <div id="uncovered-banner" style="display:none;flex-direction:column;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--bg-select);"></div>
   <div class="tabs">
     <div class="tabs-left">
       <button class="tab-btn active" onclick="switchTab('carriers', this)">Fleet Management</button>
@@ -3735,6 +3741,15 @@ HTML_UI = r"""<!DOCTYPE html>
           </tbody>
         </table>
       </div>
+      <details id="sysview-slots" style="display:none;margin-top:8px;">
+        <summary style="cursor:pointer;font-weight:600;font-size:12px;">Slot counts (from the game's system map)</summary>
+        <div class="card-sub" style="margin:6px 0;">Type only what you read in the game. All slots of a body, including built ones. Leave a box empty if you did not look; 0 means none.</div>
+        <div id="sysview-slot-rows" style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;"></div>
+        <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
+          <button type="button" class="btn btn-sm" onclick="saveSlotCounts()">Save Slot Counts</button>
+          <span id="sysview-slot-status" class="card-sub"></span>
+        </div>
+      </details>
     </div>
     <div id="group-op-controls" class="controls" style="display:none;">
       <span id="gop-conn-pill" class="dispatch-badge inactive">DISCONNECTED</span>
@@ -4083,6 +4098,11 @@ HTML_UI = r"""<!DOCTYPE html>
     <div class="modal-field">
       <label for="setup-ananke-key">Ananke API Key (optional &mdash; higher rate limits for carrier routing)</label>
       <input type="password" id="setup-ananke-key" placeholder="ak_..." autocomplete="off" />
+    </div>
+    <div class="modal-field">
+      <label>Commanders sent to Atlas / GDR</label>
+      <span class="card-sub">Nothing is sent for a commander set to Ignore. This does not affect EDDN, EDSM or Raven Colonial.</span>
+      <div id="setup-gdr-cmdrs" style="display:flex;flex-direction:column;gap:4px;max-height:160px;overflow-y:auto;margin-top:6px;"></div>
     </div>
     <div class="modal-field">
       <label for="setup-rc-cmdr">Raven Colonial Auth (optional &mdash; required for In-Flight ship cargo)</label>
@@ -6934,7 +6954,79 @@ HTML_UI = r"""<!DOCTYPE html>
     }
   }
 
+  let _slotPanelFor = "";
+
+  async function renderSlotPanel() {
+    const panel = document.getElementById("sysview-slots");
+    const box = document.getElementById("sysview-slot-rows");
+    if (!panel || !box) return;
+    const bodies = systemViewData?.bodies || [];
+    const address = systemViewData?.id64 ? String(systemViewData.id64) : "";
+    if (!address || !bodies.length) {
+      panel.style.display = "none";
+      _slotPanelFor = "";
+      return;
+    }
+    panel.style.display = "block";
+    // Only rebuilt for another system, so the 30 s refresh does not wipe what is being typed
+    if (_slotPanelFor === address) return;
+    _slotPanelFor = address;
+    const saved = await window.pywebview?.api?.get_slot_counts?.(address) || {};
+    if (_slotPanelFor !== address) return;
+    box.textContent = "";
+    document.getElementById("sysview-slot-status").textContent = "";
+    bodies.forEach(body => {
+      const row = document.createElement("div");
+      row.className = "slot-row";
+      row.dataset.body = body.num;
+      row.style.cssText = "display:flex;align-items:center;gap:8px;";
+      const name = document.createElement("span");
+      name.style.flex = "1";
+      name.textContent = body.name;
+      if (body.no_number) name.textContent = body.name + " (no game body number found: scan it, then reload)";
+      row.appendChild(name);
+      ["orbital", "ground"].forEach(kind => {
+        const label = document.createElement("label");
+        label.className = "card-sub";
+        label.textContent = (kind === "orbital" ? "Orbital " : "Ground ");
+        const input = document.createElement("input");
+        input.type = "number";
+        input.min = "0";
+        input.max = "40";
+        input.className = "rc-input";
+        input.style.width = "64px";
+        input.dataset.kind = kind;
+        input.disabled = Boolean(body.no_number);
+        const value = saved[String(body.num)]?.[kind];
+        input.value = (value === 0 || value) ? value : "";
+        label.appendChild(input);
+        row.appendChild(label);
+      });
+      box.appendChild(row);
+    });
+  }
+
+  async function saveSlotCounts() {
+    const status = document.getElementById("sysview-slot-status");
+    const rows = Array.from(document.querySelectorAll("#sysview-slot-rows .slot-row")).map(row => ({
+      bodyId: Number(row.dataset.body),
+      orbital: row.querySelector('[data-kind="orbital"]').value,
+      ground: row.querySelector('[data-kind="ground"]').value
+    }));
+    const bad = rows.some(r => [r.orbital, r.ground].some(v => v !== "" && !(Number.isInteger(Number(v)) && v >= 0 && v <= 40)));
+    if (bad) {
+      status.textContent = "Counts are whole numbers from 0 to 40.";
+      return;
+    }
+    const res = await window.pywebview.api.save_slot_counts(_slotPanelFor, systemViewData?.system_name || "", rows);
+    status.textContent = !res?.ok ? (res?.error || "Could not save.")
+      : res.queued ? "Saved and queued for the GDR."
+      : res.pending ? "Saved here. Not sent: turn on Ananke / Atlas Ingest, then save again."
+      : "Saved.";
+  }
+
   function renderSystemView() {
+    renderSlotPanel();
     const statusEl = document.getElementById("sysview-status");
     const tbody = document.getElementById("sysview-body");
     if (!tbody) return;
@@ -8397,6 +8489,109 @@ HTML_UI = r"""<!DOCTYPE html>
     statusEl.textContent = `Verified ${okCount}/${rows.length} key(s).`;
   }
 
+  // ---- plugin tabs: each runs in its own sandboxed frame, which can only reach its own plugin ----
+  const _pluginFrames = new Map();  // plugin id -> { button, panel, frame, source }
+
+  function pluginThemeVars() {
+    const style = getComputedStyle(document.body);
+    const vars = {};
+    ["--bg-main", "--bg-panel", "--bg-card", "--bg-btn", "--bg-btn-hover", "--bg-select", "--accent", "--border", "--fg-primary", "--fg-muted"]
+      .forEach(name => { vars[name] = style.getPropertyValue(name).trim(); });
+    return vars;
+  }
+
+  function pluginDocument(tab) {
+    const theme = Object.entries(pluginThemeVars()).map(([k, v]) => k + ":" + v).join(";");
+    const bridge = `(() => {
+      const waiting = new Map();
+      let next = 0;
+      window.edl = { call(action, data) {
+        return new Promise((resolve, reject) => {
+          const id = ++next;
+          waiting.set(id, { resolve, reject });
+          parent.postMessage({ edl: "call", id, action: String(action), data: data === undefined ? null : data }, "*");
+        });
+      } };
+      window.addEventListener("message", e => {
+        if (e.source !== parent || !e.data) return;
+        if (e.data.edl === "theme") {
+          Object.entries(e.data.vars).forEach(([k, v]) => document.documentElement.style.setProperty(k, v));
+        }
+        if (e.data.edl !== "reply") return;
+        const job = waiting.get(e.data.id);
+        if (!job) return;
+        waiting.delete(e.data.id);
+        if (e.data.ok) job.resolve(e.data.result); else job.reject(new Error(e.data.error));
+      });
+    })();`;
+    const safeCss = String(tab.css || "").replace(/<\/style/gi, "<\\/style");
+    const safeJs = String(tab.js || "").replace(/<\/script/gi, "<\\/script");
+    return "<!DOCTYPE html><html><head><meta charset='utf-8'><style>:root{" + theme + "}"
+      + "body{margin:0;padding:12px;background:var(--bg-main);color:var(--fg-primary);font:13px 'Segoe UI',sans-serif;}"
+      + safeCss + "</style></head><body>" + (tab.html || "")
+      + "<scr" + "ipt>" + bridge + "</scr" + "ipt><scr" + "ipt>" + safeJs + "</scr" + "ipt></body></html>";
+  }
+
+  async function refreshPluginTabs() {
+    const bar = document.querySelector(".tabs-left");
+    const first = document.getElementById("tab-carriers");
+    if (!bar || !first || !window.pywebview?.api?.get_plugin_tabs) return;
+    const tabs = await window.pywebview.api.get_plugin_tabs() || [];
+    const wanted = new Set(tabs.map(t => t.id));
+    for (const [id, item] of Array.from(_pluginFrames)) {
+      if (wanted.has(id)) continue;
+      const wasActive = item.panel.classList.contains("active");
+      item.button.remove();
+      item.panel.remove();
+      _pluginFrames.delete(id);
+      if (wasActive) bar.querySelector(".tab-btn")?.click();
+    }
+    tabs.forEach(tab => {
+      const source = JSON.stringify([tab.title, tab.html, tab.css, tab.js]);
+      let item = _pluginFrames.get(tab.id);
+      if (item && item.source === source) return;  // leave a running page alone
+      if (!item) {
+        const button = document.createElement("button");
+        button.className = "tab-btn";
+        const panel = document.createElement("div");
+        panel.className = "tab-content";
+        panel.id = "tab-plugin-" + tab.id;
+        const frame = document.createElement("iframe");
+        frame.setAttribute("sandbox", "allow-scripts allow-forms");
+        frame.style.cssText = "width:100%;flex:1;min-height:0;height:100%;border:0;";
+        panel.appendChild(frame);
+        button.addEventListener("click", () => {
+          switchTab("plugin-" + tab.id, button);
+          frame.contentWindow?.postMessage({ edl: "theme", vars: pluginThemeVars() }, "*");
+        });
+        bar.appendChild(button);
+        first.parentNode.appendChild(panel);
+        item = { button, panel, frame };
+        _pluginFrames.set(tab.id, item);
+      }
+      item.source = source;
+      item.button.textContent = tab.title;
+      item.frame.srcdoc = pluginDocument(tab);
+    });
+  }
+
+  window.addEventListener("message", async e => {
+    if (!e.data || e.data.edl !== "call") return;
+    // Which plugin is asking comes from the frame itself, never from the message
+    const found = Array.from(_pluginFrames).find(([, item]) => item.frame.contentWindow === e.source);
+    if (!found) return;
+    let reply;
+    try {
+      reply = await window.pywebview.api.plugin_call(found[0], e.data.action, e.data.data);
+    } catch (err) {
+      reply = { ok: false, error: String(err) };
+    }
+    e.source.postMessage({ edl: "reply", id: e.data.id, ok: Boolean(reply?.ok), result: reply?.result, error: reply?.error }, "*");
+  });
+
+  // Plugins start on their own thread, so look a few times after the app opens
+  window.addEventListener("pywebviewready", () => [500, 2000, 6000, 15000].forEach(ms => setTimeout(refreshPluginTabs, ms)));
+
   async function refreshPlugins() {
     const box = document.getElementById("setup-plugin-list");
     if (!box || !window.pywebview?.api?.get_plugins) return;
@@ -8419,6 +8614,7 @@ HTML_UI = r"""<!DOCTYPE html>
       tick.addEventListener("change", async () => {
         await window.pywebview.api.set_plugin_enabled(p.id, tick.checked);
         setTimeout(refreshPlugins, 800);
+        [800, 3000].forEach(ms => setTimeout(refreshPluginTabs, ms));
       });
       const text = document.createElement("span");
       text.textContent = [p.name, p.version, p.author ? "by " + p.author : ""].filter(Boolean).join(" ")
@@ -8427,6 +8623,70 @@ HTML_UI = r"""<!DOCTYPE html>
       box.appendChild(row);
     });
   }
+
+  async function setCommanderIgnored(cmdr, ignored) {
+    let drop = false;
+    if (ignored && cmdr.waiting > 0) {
+      drop = window.confirm(cmdr.waiting + " lines are waiting for CMDR " + cmdr.name
+        + ".\n\nOK: delete them.\nCancel: keep them (they are sent if you switch back to Send).\n\n"
+        + "Your journal files are not touched either way.");
+    }
+    await window.pywebview.api.set_commander_ignored(cmdr.fid, cmdr.name, ignored, drop);
+    refreshGdrCommanders();
+    refreshUncovered();
+  }
+
+  async function refreshGdrCommanders() {
+    const box = document.getElementById("setup-gdr-cmdrs");
+    if (!box || !window.pywebview?.api?.get_gdr_commanders) return;
+    const res = await window.pywebview.api.get_gdr_commanders();
+    box.textContent = "";
+    (res?.commanders || []).forEach(cmdr => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:8px;";
+      const name = document.createElement("span");
+      name.style.flex = "1";
+      name.textContent = "CMDR " + cmdr.name + (cmdr.uncovered ? " (not covered by your key)" : "")
+        + (cmdr.waiting ? " - " + cmdr.waiting + " lines waiting" : "");
+      const choice = document.createElement("select");
+      choice.style.width = "auto";
+      choice.add(new Option("Send", "send"));
+      choice.add(new Option("Ignore", "ignore"));
+      choice.value = cmdr.ignored ? "ignore" : "send";
+      choice.addEventListener("change", () => setCommanderIgnored(cmdr, choice.value === "ignore"));
+      row.append(name, choice);
+      box.appendChild(row);
+    });
+    if (!box.childElementCount) box.textContent = "No commanders found in your journals.";
+  }
+
+  async function refreshUncovered() {
+    const banner = document.getElementById("uncovered-banner");
+    if (!banner || !window.pywebview?.api?.get_uncovered_commanders) return;
+    const list = await window.pywebview.api.get_uncovered_commanders() || [];
+    banner.textContent = "";
+    banner.style.display = list.length ? "flex" : "none";
+    list.forEach(cmdr => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+      const text = document.createElement("span");
+      text.textContent = "This key doesn't cover CMDR " + cmdr.name + ".";
+      const ignore = document.createElement("button");
+      ignore.className = "btn btn-sm";
+      ignore.textContent = "Ignore this commander";
+      ignore.addEventListener("click", () => setCommanderIgnored(cmdr, true));
+      const other = document.createElement("button");
+      other.className = "btn btn-sm";
+      other.textContent = "Use another key";
+      other.addEventListener("click", async () => {
+        await openSetupModal();
+        document.getElementById("setup-ananke-key")?.focus();
+      });
+      row.append(text, ignore, other);
+      banner.appendChild(row);
+    });
+  }
+  setInterval(refreshUncovered, 15000);
 
   async function openSetupModal() {
     const container = document.getElementById("setup-carrier-rows");
@@ -8463,6 +8723,7 @@ HTML_UI = r"""<!DOCTYPE html>
       if (commBox) commBox.innerHTML = "";
       await loadJournalCommandersForSetup();
       refreshPlugins();
+      refreshGdrCommanders();
       const edsmKeys = commSync.edsm_keys || {};
       const allCommCmdrs = Object.keys(edsmKeys);
       allCommCmdrs.forEach(c => {
@@ -16163,6 +16424,7 @@ class WebView2Api:
             _cs_cfg["ananke_api_key"] = str(self.user_config.get("ananke_api_key") or "").strip()
             _cs_cfg["enhanced_queue_path"] = os.path.join(DATA_DIR, "enhanced_queue.json")
             _cs_cfg["journal_dirs"] = list(self.user_config.get("journal_dirs") or [])
+            _cs_cfg["ignored_commanders"] = dict(self.user_config.get("ignored_commanders") or {})
             self._community_sync = CommunitySyncEngine(
                 app_version=APP_VERSION,
                 config=_cs_cfg,
@@ -16216,6 +16478,11 @@ class WebView2Api:
                 APP_VERSION,
                 os.path.join(DATA_DIR, "plugins"),
                 (self.user_config.get("plugins") or {}).get("enabled") or [],
+                services={
+                    "raven_commanders": self._plugin_raven_commanders,
+                    "fetch_ravencolonial_build": self._plugin_fetch_build,
+                    "link_ravencolonial_commander": self._plugin_link_commander,
+                },
             )
             self._plugins.start()
         except Exception as exc:
@@ -17622,7 +17889,10 @@ class WebView2Api:
                             logger.debug("CommunitySync event error in %s: %s", path, exc)
                     if getattr(self, "_heartbeat", None) is not None and not suppress_chime:
                         try:
-                            self._heartbeat.on_journal_event(ev)
+                            if self._folder_commander_ignored(folder):
+                                self._heartbeat.forget()
+                            else:
+                                self._heartbeat.on_journal_event(ev)
                         except Exception as exc:
                             logger.debug("Heartbeat event error in %s: %s", path, exc)
                     if getattr(self, "_group_op", None) is not None:
@@ -19619,6 +19889,144 @@ class WebView2Api:
             "commodity_names": disp_map,
         }
 
+    def _send_places(self, system_address, system_name, key, lists):
+        """Queue app data for the GDR once per change (spec entries 16 and 23)."""
+        engine = getattr(self, "_community_sync", None)
+        if engine is None or not system_address or not system_name:
+            return False
+        digest = hashlib.sha256(json.dumps(lists, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        with self.lock:
+            sent = self.user_config.get("gdr_sent_places") or {}
+            if sent.get(key) == digest:
+                return True
+        enhanced = getattr(engine, "enhanced", None)
+        fid = str(getattr(enhanced, "live_fid", "") or "")
+        cmdr = str(getattr(enhanced, "live_cmdr", "") or "")
+        if not fid:
+            logger.debug("App data for %s not queued yet: no commander seen in the journals", system_name)
+            return False
+        if engine.queue_ananke_places(system_address, system_name, cmdr=cmdr, fid=fid, **lists):
+            with self.lock:
+                self.user_config.setdefault("gdr_sent_places", {})[key] = digest
+            self._save_user_config()
+            logger.info("Queued app data for the GDR: %s", key)
+            return True
+        return False
+
+    def get_slot_counts(self, system_address=0):
+        with self.lock:
+            return dict((self.user_config.get("slot_counts") or {}).get(str(system_address)) or {})
+
+    def save_slot_counts(self, system_address=0, system_name="", rows=None):
+        """Keep the slot counts the commander read in the system map, and send what is new."""
+        try:
+            address = int(system_address)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "This system has no address, so the counts cannot be saved."}
+        now_iso = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.lock:
+            table = dict((self.user_config.get("slot_counts") or {}).get(str(address)) or {})
+            for row in rows or []:
+                body = str(row.get("bodyId"))
+                new = {k: gdr_places.slot_count(row.get(k)) for k in ("orbital", "ground")}
+                old = table.get(body) or {}
+                if new["orbital"] is None and new["ground"] is None:
+                    table.pop(body, None)
+                elif (old.get("orbital"), old.get("ground")) != (new["orbital"], new["ground"]):
+                    table[body] = {**new, "timestamp": now_iso, "unsent": True}
+            self.user_config.setdefault("slot_counts", {})[str(address)] = table
+        self._save_user_config()
+        entries, queued = self._send_pending_slots(address, system_name)
+        logger.info("Saved slot counts for %s: %d bodies, %d to send, queued=%s",
+                    system_name, len(table), entries, queued)
+        return {"ok": True, "saved": len(table), "queued": queued, "pending": entries}
+
+    def _send_pending_slots(self, address, system_name):
+        with self.lock:
+            table = (self.user_config.get("slot_counts") or {}).get(str(address)) or {}
+        pending = {b: r for b, r in table.items() if r.get("unsent")}
+        entries = [e for e in (gdr_places.slot_entry(b, r) for b, r in pending.items()) if e]
+        queued = bool(entries) and self._send_places(
+            address, str(system_name or ""), f"slots-{address}", {"slots": entries})
+        if queued:
+            with self.lock:
+                for record in pending.values():
+                    record.pop("unsent", None)
+            self._save_user_config()
+        return len(entries), bool(queued)
+
+    def _real_body_numbers(self, view):
+        """Give each body of a System View the game's BodyID, or mark it as having none."""
+        try:
+            address = int(view.get("id64") or 0)
+        except (TypeError, ValueError):
+            return
+        system_name = str(view.get("system_name") or "")
+        odd = [b for b in view.get("bodies") or [] if gdr_places.body_id(b.get("num")) is None]
+        if not address or not odd:
+            return
+        cache = self.user_config.setdefault("body_numbers", {})
+        rows = None
+        moved = False
+        for body in odd:
+            cache_key = f"{address}|{body['name'].lower()}"
+            real = cache.get(cache_key)
+            if real is None:
+                if rows is None:
+                    rows = self._gdr_bodies(address)
+                real = gdr_places.body_id_in_rows(rows, body["name"], system_name)
+                if real is None:
+                    real = gdr_places.body_id_in_journals(
+                        self._get_journal_dirs(), address, body["name"], system_name)
+                if real is not None:
+                    cache[cache_key] = real
+            old = str(body["num"])
+            if real is None:
+                body["no_number"] = True
+                logger.warning("No game body number found for %s; its slot counts are not sent", body["name"])
+                continue
+            logger.info("Body %s is BodyID %d (Raven Colonial numbers it %s)", body["name"], real, old)
+            body["num"] = real
+            with self.lock:
+                table = (self.user_config.get("slot_counts") or {}).get(str(address)) or {}
+                record = table.pop(old, None)
+                if record and str(real) not in table:
+                    table[str(real)] = dict(record, unsent=True)  # keeps the time it was read
+                    moved = True
+        self._save_user_config()
+        if moved:
+            self._send_pending_slots(address, system_name)
+
+    def _gdr_bodies(self, address):
+        key = str(self.user_config.get("ananke_api_key") or "").strip()
+        if not key:
+            return []
+        req = urllib.request.Request(
+            f"https://gdr.projectgaltea.org/api/v1/system/bodies?id64={int(address)}",
+            headers={"X-Api-Key": key, "User-Agent": f"EDLogistics/{APP_VERSION}"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8", "ignore"))
+        except Exception as exc:
+            logger.debug("GDR body list for %s not available: %s", address, exc)
+            return []
+
+    def _send_planner_places(self, plan):
+        try:
+            address = int(plan.get("system_address") or 0)
+            name = str(plan.get("system_name") or "")
+            lists = {}
+            entry = gdr_places.plan_entry(plan)
+            if entry:
+                lists["plans"] = [entry]
+            targets = gdr_places.carrier_targets(plan)
+            if targets:
+                lists["app"] = targets
+            if lists:
+                self._send_places(address, name, f"planner-{address}", lists)
+        except Exception as exc:
+            logger.warning("Could not queue the load plan for the GDR: %s", exc)
+
     def save_planner_current_plan(self, plan=None):
         with self.lock:
             if isinstance(plan, dict) and (plan.get("system_name") or plan.get("slots") or plan.get("builds")):
@@ -19626,6 +20034,8 @@ class WebView2Api:
             else:
                 self.user_config.pop("planner_current_plan", None)
             self._save_user_config()
+        if isinstance(plan, dict):
+            self._send_planner_places(plan)
         return {"ok": True}
 
     def save_named_planner_plan(self, plan_name="", plan=None):
@@ -20262,6 +20672,7 @@ class WebView2Api:
                 runtime_cfg["ananke_api_key"] = str(self.user_config.get("ananke_api_key") or "").strip()
                 runtime_cfg["enhanced_queue_path"] = os.path.join(DATA_DIR, "enhanced_queue.json")
                 runtime_cfg["journal_dirs"] = list(self.user_config.get("journal_dirs") or [])
+                runtime_cfg["ignored_commanders"] = dict(self.user_config.get("ignored_commanders") or {})
                 self._community_sync.update_config(runtime_cfg)
         return {"ok": True}
 
@@ -20276,6 +20687,85 @@ class WebView2Api:
             status = self._community_sync.get_status()
             return {"ok": True, **status}
         return {"ok": True}
+
+    def _folder_commander_ignored(self, folder):
+        ignored = self.user_config.get("ignored_commanders") or {}
+        if not ignored:
+            return False
+        with self.lock:
+            name = str((self._colonise_state_by_dir.get(folder) or {}).get("cmdr") or "").strip().lower()
+        return bool(name) and name in {str(n).strip().lower() for n in ignored.values()}
+
+    def _journal_commander_ids(self):
+        """FID -> commander name, from the head of every journal. Each file is read once."""
+        cache = getattr(self, "_cmdr_id_cache", None)
+        if cache is None:
+            cache = self._cmdr_id_cache = {}
+        found = {}
+        for folder in self._get_journal_dirs():
+            for path in sorted(glob.glob(os.path.join(folder, "Journal.*.log"))):
+                if path not in cache:
+                    hit = None
+                    try:
+                        with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+                            for i, line in enumerate(handle):
+                                if i >= 60:
+                                    break
+                                if '"FID"' not in line:
+                                    continue
+                                ev = json.loads(line)
+                                name = str(ev.get("Name") or ev.get("Commander") or "").strip()
+                                if ev.get("FID") and name:
+                                    hit = (str(ev["FID"]), name)
+                                    break
+                    except (OSError, ValueError) as exc:
+                        logger.debug("Commander scan skipped %s: %s", path, exc)
+                    if hit is None:
+                        continue  # still being written: look again next time
+                    cache[path] = hit
+                found[cache[path][0]] = cache[path][1]
+        return found
+
+    def get_gdr_commanders(self):
+        ignored = dict(self.user_config.get("ignored_commanders") or {})
+        found = self._journal_commander_ids()
+        for fid, name in ignored.items():
+            found.setdefault(fid, name)
+        enhanced = getattr(getattr(self, "_community_sync", None), "enhanced", None)
+        out = [{
+            "fid": fid, "name": name, "ignored": fid in ignored,
+            "uncovered": bool(enhanced and fid in enhanced.not_linked),
+            "waiting": enhanced.waiting_lines(fid) if enhanced else 0,
+        } for fid, name in sorted(found.items(), key=lambda kv: kv[1].lower())]
+        return {"ok": True, "commanders": out}
+
+    def get_uncovered_commanders(self):
+        """Commanders the server said the key does not cover (no journal scan: polled by the page)."""
+        enhanced = getattr(getattr(self, "_community_sync", None), "enhanced", None)
+        if enhanced is None:
+            return []
+        with enhanced.lock:
+            return [{"fid": f, "name": enhanced.cmdr_by_fid.get(f) or f, "waiting": enhanced.waiting_lines(f)}
+                    for f in sorted(enhanced.not_linked) if f not in enhanced.ignored]
+
+    def set_commander_ignored(self, fid="", name="", ignored=False, delete_waiting=False):
+        fid = str(fid or "").strip()
+        if not fid:
+            return {"ok": False}
+        with self.lock:
+            table = dict(self.user_config.get("ignored_commanders") or {})
+            if ignored:
+                table[fid] = str(name or fid)
+            else:
+                table.pop(fid, None)
+            self.user_config["ignored_commanders"] = table
+        self.save_community_sync_config(self.user_config.get("community_sync") or {})
+        deleted = 0
+        if ignored and delete_waiting and self._community_sync is not None:
+            deleted = self._community_sync.delete_waiting(fid)
+        logger.info("Commander %s (%s) set to %s; %d waiting item(s) deleted",
+                    name, fid, "Ignore" if ignored else "Send", deleted)
+        return {"ok": True, "deleted": deleted}
 
     def get_enhanced_places(self, system_id64=None, since=None):
         """Read back slots, facilities, plans, and app entries from GET /api/enhanced/places."""
@@ -21733,6 +22223,37 @@ class WebView2Api:
                 self._file_offsets[latest] = 0
                 self._tail_journal_file(latest, folder, suppress_chime=True)
         return self.get_carriers()
+
+    def _plugin_raven_commanders(self):
+        with self.lock:
+            keys = dict((self.user_config.get("rc_sync") or {}).get("cmdr_keys") or {})
+        main_cmdr, main_key = self._get_ravencolonial_auth()
+        if main_cmdr and main_key and main_cmdr.lower() not in {str(c).lower() for c in keys}:
+            keys[main_cmdr] = main_key
+        return [{"name": str(c), "key": str(k)} for c, k in keys.items() if str(c).strip() and str(k).strip()]
+
+    def _plugin_raven_auth(self, commander=""):
+        wanted = str(commander or "").strip().lower()
+        for row in self._plugin_raven_commanders():
+            if wanted and row["name"].strip().lower() == wanted:
+                return row["name"], row["key"]
+        return self._get_ravencolonial_auth()
+
+    def _plugin_fetch_build(self, url_or_id, commander=""):
+        cmdr, key = self._plugin_raven_auth(commander)
+        return fetch_ravencolonial_build(url_or_id, rc_cmdr=cmdr, rc_api_key=key)
+
+    def _plugin_link_commander(self, url_or_id, commander, unlink=False):
+        cmdr, key = self._plugin_raven_auth(commander)
+        return link_ravencolonial_commander(url_or_id, commander, unlink=unlink, rc_cmdr=cmdr, rc_api_key=key)
+
+    def get_plugin_tabs(self):
+        return self._plugins.tabs() if getattr(self, "_plugins", None) is not None else []
+
+    def plugin_call(self, plugin_id="", action="", data=None):
+        if getattr(self, "_plugins", None) is None:
+            return {"ok": False, "error": "Plugins are not available."}
+        return self._plugins.call(str(plugin_id or ""), str(action or ""), data)
 
     def get_plugins(self):
         if getattr(self, "_plugins", None) is None:
@@ -23420,6 +23941,10 @@ class WebView2Api:
                         b["name"] = ov["build_name"]
                     if b.get("status") == "planned":
                         b["status"] = "active"
+            try:
+                self._real_body_numbers(sys_view)
+            except Exception as exc:
+                logger.warning("Could not check body numbers: %s", exc)
             return {"ok": True, "system": sys_view}
         except Exception as exc:
             logger.warning("fetch_system_view failed for %s: %s", target, exc)
@@ -23478,6 +24003,18 @@ class WebView2Api:
                 override_site_id=system_site_id,
                 override_build_type=build_type,
             )
+            try:
+                kind = ""
+                if build_type and carrier_planner is not None:
+                    kind = carrier_planner.get_build_type_commodities(build_type)[1] or build_type
+                entry = gdr_places.facility_entry(
+                    kind, build_name or res.get("build_name"), active.get("market_id"),
+                    active.get("body_num"), system_site_id)
+                if entry:
+                    self._send_places(int(active.get("system_address") or 0), str(active.get("star_system") or ""),
+                                      f"facility-{entry['id']}", {"facilities": [entry]})
+            except Exception as exc:
+                logger.warning("Could not queue the new site for the GDR: %s", exc)
             with self.lock:
                 self._last_colonised_url = str(res.get("build_url") or "")
                 self._last_colonised_market_id = int(active.get("market_id") or 0)

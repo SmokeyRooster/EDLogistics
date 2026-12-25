@@ -687,6 +687,8 @@ class CommunitySyncEngine:
             return
         with self.lock:
             fid = str(fid or "").strip() or self._fid_for(cmdr)
+            if self._is_ignored(fid, cmdr):
+                return
             sys_rec = self._ananke_buffers.setdefault((fid, id64), {
                 "id64": id64,
                 "name": str(system_name).strip(),
@@ -1121,6 +1123,8 @@ class CommunitySyncEngine:
 
     def _buffer_ananke_event(self, ev: Dict[str, Any], ctx: Dict[str, Any], jdir: str, cfg: Dict[str, Any]) -> None:
         """Extract Spansh-style + v2 telemetry from a live journal/companion event into per-system Ananke buffers."""
+        if self._is_ignored(ctx.get("fid"), ctx.get("cmdr")):
+            return
         if (not str(ctx.get("gameversion") or "").strip() or not str(ctx.get("gamebuild") or "").strip()) and jdir:
             self._fallback_seed_fileheader(ctx, jdir)
 
@@ -1535,23 +1539,46 @@ class CommunitySyncEngine:
         if flush_now:
             self._flush_ananke_batches()
 
+    def _is_ignored(self, fid: Any = "", cmdr: Any = "") -> bool:
+        """True for a commander the user set to Ignore (by FID, or by name while the FID is unknown)."""
+        ignored = self.config.get("ignored_commanders") or {}
+        if not ignored:
+            return False
+        if fid:
+            return str(fid) in ignored
+        name = str(cmdr or "").strip().lower()
+        return bool(name) and name in {str(n).strip().lower() for n in ignored.values()}
+
+    def delete_waiting(self, fid: str) -> int:
+        """Drop everything queued for an ignored commander."""
+        if not self._is_ignored(fid):
+            return 0
+        with self.lock:
+            gone = [k for k in self._ananke_buffers if k[0] == fid]
+            for key in gone:
+                del self._ananke_buffers[key]
+            self._ananke_dirty = True
+        return len(gone) + (self.enhanced.delete_waiting(fid) if self.enhanced is not None else 0)
+
     def queue_ananke_places(self, system_id64: int, system_name: str, cmdr: str = "", fid: str = "",
-                            **lists: Any) -> None:
+                            **lists: Any) -> bool:
         """Queue app-known slots, facilities, plans, or app entries (Entries 15, 16, 23) for the next batch."""
         try:
             id64 = int(system_id64)
         except (TypeError, ValueError):
-            return
+            return False
         name = str(system_name or "").strip()
         if not name:
-            return
+            return False
         now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.lock:
             if not self.config.get("ananke_enabled"):
-                return
+                return False
             allowed_lists = self._ananke_health.get("lists") or set()
             allowed_kinds = self._ananke_health.get("appKinds") or set()
             fid = str(fid or "").strip() or self._fid_for(cmdr)
+            if self._is_ignored(fid, cmdr):
+                return False
             sys_rec = self._ananke_buffers.setdefault((fid, id64), {
                 "id64": id64,
                 "name": name,
@@ -1579,6 +1606,11 @@ class CommunitySyncEngine:
                 if cleaned:
                     sys_rec.setdefault("_v2", {}).setdefault(lname, []).extend(cleaned)
             self._ananke_dirty = True
+            self._ananke_fresh = True
+            queued = any(sys_rec.get("_v2", {}).get(n) for n in ("slots", "facilities", "plans", "app"))
+            logger.debug("Ananke: app data queued for %s: %s", name,
+                         {n: len(v) for n, v in (sys_rec.get("_v2") or {}).items()})
+            return queued
 
     def _load_ananke_queue(self) -> None:
         if not self._ananke_queue_path or not os.path.isfile(self._ananke_queue_path):
@@ -1659,7 +1691,7 @@ class CommunitySyncEngine:
 
     def _flush_ananke_commander(self, fid: str) -> None:
         now = time.time()
-        if now < self._ananke_next_try or now < self._ananke_blocked.get(fid, 0.0):
+        if now < self._ananke_next_try or now < self._ananke_blocked.get(fid, 0.0) or self._is_ignored(fid):
             return
         with self.lock:
             cfg = dict(self.config)
@@ -1722,6 +1754,12 @@ class CommunitySyncEngine:
                 req_id = (resp_hdrs.get("X-Request-Id") if resp_hdrs else None) or "-"
                 logger.info("Ananke POST %s -> HTTP %d X-Request-Id=%s (%d bytes sent)",
                             url, resp.status, req_id, len(body_bytes))
+                try:
+                    places = json.loads(resp_text).get("places")
+                except (ValueError, AttributeError):
+                    places = None
+                if places:  # slots, facilities, plans, app: what was taken, new or dropped
+                    logger.info("Ananke X-Request-Id=%s places: %s", req_id, json.dumps(places)[:600])
                 return (200 <= resp.status < 300), resp.status, (resp_text or "OK")
 
         allowed_lists = health_snap.get("lists") or set()

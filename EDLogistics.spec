@@ -11,7 +11,7 @@ a = Analysis(
         ('freesound_community-a320-tritone-chime-104562.mp3', '.'),
         ('freesound_community-subway-station-chime-100558.mp3', '.'),
     ],
-    hiddenimports=['webview', 'webview.platforms.winforms', 'webview.platforms.edgechromium', 'clr', 'pythonnet', 'clr_loader', 'galtea_dispatch', 'ravencolonial_sync', 'station_market_intel', 'community_sync', 'navigation_manager', 'carrier_planner', 'group_op_sync', 'heartbeat_sync', 'updater', 'enhanced_ingest', 'plugin_manager'],
+    hiddenimports=['webview', 'webview.platforms.winforms', 'webview.platforms.edgechromium', 'clr', 'pythonnet', 'clr_loader', 'galtea_dispatch', 'ravencolonial_sync', 'station_market_intel', 'community_sync', 'navigation_manager', 'carrier_planner', 'group_op_sync', 'heartbeat_sync', 'updater', 'enhanced_ingest', 'plugin_manager', 'gdr_places'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

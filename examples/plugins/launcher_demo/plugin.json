@@ -1,0 +1,7 @@
+{
+  "name": "Launcher Demo",
+  "version": "1.0",
+  "author": "EDLogistics",
+  "description": "Example of a plugin with its own tab.",
+  "api_version": 2
+}
