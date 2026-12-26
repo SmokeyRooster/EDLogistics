@@ -1,6 +1,7 @@
 """EDLogistics WebView2 — GPU-accelerated dashboard using pywebview (Edge WebView2)."""
 
 import base64
+import calendar
 import csv
 import ctypes
 import ctypes.wintypes as wintypes
@@ -117,7 +118,7 @@ except ImportError:
     webview = None
 
 APP_TITLE = "EDLogistics (WebView2)"
-APP_VERSION = "2.5.6"
+APP_VERSION = "2.5.7"
 RAVEN_COLONIAL_API_BASE = "https://ravencolonial.net"
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -1602,6 +1603,14 @@ def _is_colonisation_ship_station(station_name: str, station_name_localised: str
         or s2.startswith("system colonisation ship")
         or s2.startswith("system colonization ship")
     )
+
+
+def _journal_seconds(ev: dict) -> float:
+    """The journal line's own time, so replayed journals keep their real order."""
+    try:
+        return float(calendar.timegm(time.strptime(str(ev.get("timestamp") or ""), "%Y-%m-%dT%H:%M:%SZ")))
+    except ValueError:
+        return time.time()
 
 
 def _is_construction_site_station(
@@ -6898,36 +6907,42 @@ HTML_UI = r"""<!DOCTYPE html>
     try {
       const st = await window.pywebview.api.get_colonisation_ship_status();
       if (st) lastColoniseStatus = st;
-      const btn = document.getElementById("btn-nexus-colonize");
-      const copyBtn = document.getElementById("btn-nexus-copy-url");
       if (st && st.created_url) {
         lastColonisedUrl = st.created_url;
       }
-      if (btn) {
-        const docked = !!(st && st.docked);
-        btn.disabled = !docked || _coloniseBusy;
-        btn.classList.toggle("active", docked);
-        btn.title = docked
-          ? `Create Raven Colonial build for ${st.system_name || "system"}${st.cmdr ? ` (${st.cmdr})` : ""}`
-          : "Dock at a System Colonisation Ship to enable";
-      }
-      if (copyBtn) {
-        copyBtn.style.display = lastColonisedUrl ? "inline-flex" : "none";
+      const shown = JSON.stringify([st && st.ships, lastColonisedUrl]);
+      if (shown !== _coloniseShown) {
+        _coloniseShown = shown;
+        renderNexus();
       }
     } catch (e) {}
   }
 
-  async function colonizeCurrentShip() {
+  let _coloniseShown = "";
+
+  function nexusColonizeButton(ship) {
+    const disabled = (!ship || _coloniseBusy) ? "disabled" : "";
+    const title = ship
+      ? `Create Raven Colonial build for ${ship.system_name || "system"}${ship.cmdr ? ` (${ship.cmdr})` : ""}`
+      : "Dock at a System Colonisation Ship to enable";
+    const who = ship && ship.cmdr ? ` (${escAttr(ship.cmdr)})` : "";
+    return `<button type="button" class="btn btn-colonize btn-nexus-colonize${ship ? " active" : ""}" style="margin-left:10px;vertical-align:middle;" ${disabled} data-market="${ship ? Number(ship.market_id) : 0}" onclick="colonizeCurrentShip(Number(this.dataset.market))" title="${escAttr(title)}">Colonize${who}</button>`;
+  }
+
+  function nexusCopyUrlButton() {
+    return `<button type="button" id="btn-nexus-copy-url" class="btn btn-sm" style="display:${lastColonisedUrl ? "inline-flex" : "none"};margin-left:6px;vertical-align:middle;" onclick="copyColonizedUrl()" title="Copy created Raven Colonial build URL">Copy URL</button>`;
+  }
+
+  async function colonizeCurrentShip(marketId) {
     if (_coloniseBusy) return;
     if (!(window.pywebview && window.pywebview.api && window.pywebview.api.colonize_current_ship)) return;
-    const btn = document.getElementById("btn-nexus-colonize");
     const statusEl = document.getElementById("nexus-status");
     const copyBtn = document.getElementById("btn-nexus-copy-url");
     _coloniseBusy = true;
-    if (btn) btn.disabled = true;
+    document.querySelectorAll(".btn-nexus-colonize").forEach(b => { b.disabled = true; });
     if (statusEl) statusEl.textContent = "Creating Raven Colonial build...";
     try {
-      const res = await window.pywebview.api.colonize_current_ship();
+      const res = await window.pywebview.api.colonize_current_ship(marketId || 0);
       if (res && res.ok && res.build_url) {
         lastColonisedUrl = res.build_url;
         if (copyBtn) copyBtn.style.display = "inline-flex";
@@ -6944,6 +6959,7 @@ HTML_UI = r"""<!DOCTYPE html>
       if (statusEl) statusEl.textContent = `Colonize failed: ${(e && e.message) ? e.message : e}`;
     } finally {
       _coloniseBusy = false;
+      _coloniseShown = "";
       refreshColoniseStatus();
     }
   }
@@ -7364,11 +7380,20 @@ HTML_UI = r"""<!DOCTYPE html>
     if (statusEl) {
       statusEl.textContent = `${name} — ${systems.length} active system(s), ${trimmed} completed trimmed.`;
     }
+    const ships = (lastColoniseStatus && lastColoniseStatus.ships) || [];
+    const sameSystem = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+    let copyUrlShown = false;
+    // docked somewhere the Nexus does not list (or no longer lists): still offer it, on top
+    const elsewhere = ships.filter(sh => !systems.some(sys => sameSystem(sys.name, sh.system_name))).map(sh => {
+      const copy = copyUrlShown ? "" : nexusCopyUrlButton();
+      copyUrlShown = true;
+      return `<tr><td></td><td style="padding-left:6px;"><strong>${escAttr(sh.system_name || "Unknown system")}</strong>${nexusColonizeButton(sh)}${copy}</td><td style="color:var(--fg-muted);">Docked here, not in this list</td></tr>`;
+    }).join("");
     if (!systems.length) {
-      tbody.innerHTML = `<tr><td colspan="3" class="empty">No active systems remaining in this Nexus.</td></tr>`;
+      tbody.innerHTML = elsewhere || `<tr><td colspan="3" class="empty">No active systems remaining in this Nexus.</td></tr>`;
       return;
     }
-    tbody.innerHTML = systems.map((sys, sysIdx) => {
+    tbody.innerHTML = elsewhere + systems.map((sys, sysIdx) => {
       const sysName = sys.name || "";
       const nick = sys.nickname || "";
       const fcDetails = Array.isArray(sys.linked_fc_details) && sys.linked_fc_details.length
@@ -7383,16 +7408,13 @@ HTML_UI = r"""<!DOCTYPE html>
         return `${escAttr(label)}${ownerLabel ? ` <span style="color:var(--fg-muted);font-size:11px;">(${escAttr(ownerLabel)})</span>` : ""}`;
       }).filter(Boolean).join(", ");
       const fcHtml = fcItemsHtml ? `<span style="margin-left:10px;color:#7dd3fc;font-size:12px;">${fcItemsHtml}</span>` : "";
-      let colonizeHtml = "";
-      if (sysIdx === 0) {
-        const docked = !!(lastColoniseStatus && lastColoniseStatus.docked);
-        const colTitle = docked
-          ? `Create Raven Colonial build for ${lastColoniseStatus.system_name || sysName}${lastColoniseStatus.cmdr ? ` (${lastColoniseStatus.cmdr})` : ""}`
-          : "Dock at a System Colonisation Ship to enable";
-        const colDisabled = (!docked || _coloniseBusy) ? "disabled" : "";
-        const colActive = docked ? " active" : "";
-        const copyDisplay = lastColonisedUrl ? "inline-flex" : "none";
-        colonizeHtml = `<button type="button" id="btn-nexus-colonize" class="btn btn-colonize${colActive}" style="margin-left:10px;vertical-align:middle;" ${colDisabled} onclick="colonizeCurrentShip()" title="${escAttr(colTitle)}">Colonize</button><button type="button" id="btn-nexus-copy-url" class="btn" style="display:${copyDisplay};margin-left:6px;font-size:13px;padding:4px 10px;vertical-align:middle;" onclick="copyColonizedUrl()" title="Copy created Raven Colonial build URL">Copy URL</button>`;
+      // the button belongs to the system a commander is docked in, not to whatever is listed first
+      const here = ships.filter(sh => sameSystem(sh.system_name, sysName));
+      let colonizeHtml = here.map(nexusColonizeButton).join("");
+      if (!ships.length && sysIdx === 0) colonizeHtml = nexusColonizeButton(null);
+      if (colonizeHtml && !copyUrlShown) {
+        colonizeHtml += nexusCopyUrlButton();
+        copyUrlShown = true;
       }
       const copySysBtn = `<button type="button" class="btn btn-sm" style="padding:1px 6px;${activeBuilds.length === 1 ? "margin-left:4px;" : ""}" title="Copy ${escAttr(sysName)}" data-sys="${escAttr(sysName)}" onclick="copyNexusSystem(this.getAttribute('data-sys'), this)">&#10697;</button>`;
       let actionHtml = copySysBtn;
@@ -18079,7 +18101,7 @@ class WebView2Api:
                     cst["station_name_raw"] = st_name
                     cst["station_name_localised"] = st_loc
                     cst["faction_name"] = str((ev.get("StationFaction") or {}).get("Name") or "").strip()
-                    cst["docked_ts"] = time.time()
+                    cst["docked_ts"] = _journal_seconds(ev)
                 else:
                     cst["docked_colonisation_ship"] = False
                     cst["docked_construction_site"] = False
@@ -18102,7 +18124,7 @@ class WebView2Api:
                     cst["station_name_raw"] = st_name
                     cst["station_name_localised"] = st_loc
                     cst["faction_name"] = str((ev.get("StationFaction") or {}).get("Name") or "").strip()
-                    cst["docked_ts"] = time.time()
+                    cst["docked_ts"] = _journal_seconds(ev)
                     logger.info("Commander '%s' docked at Construction Site '%s' in %s (marketId=%s)", cst["cmdr"] or folder, cst["station_name"], cst["star_system"], cst["market_id"])
                 else:
                     cst["docked_colonisation_ship"] = False
@@ -18125,7 +18147,6 @@ class WebView2Api:
                     cst["market_id"] = int(ev.get("MarketID") or 0)
                 if not cst.get("docked_construction_site") and cst.get("market_id"):
                     cst["docked_construction_site"] = True
-                    cst["docked_ts"] = time.time()
                     if not cst.get("station_name"):
                         cst["station_name"] = f"Construction Site ({cst['market_id']})"
                     logger.info(
@@ -18134,6 +18155,10 @@ class WebView2Api:
                         cst.get("star_system") or "?",
                         cst["market_id"],
                     )
+                # the construction menu is open: this commander is the one working here now
+                cst["docked_ts"] = _journal_seconds(ev)
+                if _is_colonisation_ship_station(cst.get("station_name_raw", ""), cst.get("station_name_localised", "")):
+                    cst["docked_colonisation_ship"] = True
                 logger.debug("Captured ColonisationConstructionDepot for %s (marketId=%s)", cst["cmdr"] or folder, cst["market_id"])
 
         if event_name == "NavRoute":
@@ -23939,40 +23964,34 @@ class WebView2Api:
             "build": fresh_build,
         }
 
-    def get_colonisation_ship_status(self):
+    def _docked_colonisation_ships(self):
+        """Every colonisation ship a commander is docked at, most recently active first."""
         with self.lock:
-            active = None
-            for st in self._colonise_state_by_dir.values():
-                if st.get("docked_colonisation_ship"):
-                    if active is None or float(st.get("docked_ts", 0.0)) > float(active.get("docked_ts", 0.0)):
-                        active = st
-            if active:
-                return {
-                    "docked": True,
-                    "cmdr": active.get("cmdr") or "",
-                    "system_name": active.get("star_system") or "",
-                    "market_id": int(active.get("market_id") or 0),
-                    "has_depot": bool(active.get("depot")),
-                    "created_url": str(self._last_colonised_url or ""),
-                }
-            return {
-                "docked": False,
-                "cmdr": "",
-                "system_name": "",
-                "market_id": 0,
-                "has_depot": False,
-                "created_url": str(self._last_colonised_url or ""),
-            }
+            states = [dict(st) for st in self._colonise_state_by_dir.values() if st.get("docked_colonisation_ship")]
+        states.sort(key=lambda st: float(st.get("docked_ts", 0.0)), reverse=True)
+        ships = {}
+        for st in states:
+            ships.setdefault(int(st.get("market_id") or 0), st)
+        return list(ships.values())
 
-    def colonize_current_ship(self):
-        with self.lock:
-            active = None
-            for st in self._colonise_state_by_dir.values():
-                if st.get("docked_colonisation_ship"):
-                    if active is None or float(st.get("docked_ts", 0.0)) > float(active.get("docked_ts", 0.0)):
-                        active = dict(st)
+    def get_colonisation_ship_status(self):
+        ships = [{
+            "cmdr": st.get("cmdr") or "",
+            "system_name": st.get("star_system") or "",
+            "market_id": int(st.get("market_id") or 0),
+            "has_depot": bool(st.get("depot")),
+        } for st in self._docked_colonisation_ships()]
+        first = ships[0] if ships else {"cmdr": "", "system_name": "", "market_id": 0, "has_depot": False}
+        return {**first, "docked": bool(ships), "ships": ships, "created_url": str(self._last_colonised_url or "")}
+
+    def colonize_current_ship(self, market_id=0):
+        wanted = int(market_id or 0)
+        ships = self._docked_colonisation_ships()
+        active = next((st for st in ships if not wanted or int(st.get("market_id") or 0) == wanted), None)
         if not active:
-            return {"ok": False, "error": "No commander is currently docked at a System Colonisation Ship."}
+            return {"ok": False, "error": "No commander is currently docked at that System Colonisation Ship."}
+        logger.info("Colonize: %s docked in %s (marketId=%s)",
+                    active.get("cmdr") or "?", active.get("star_system") or "?", active.get("market_id"))
         rc_cmdr, rc_key = self._get_ravencolonial_auth()
         try:
             res = create_ravencolonial_project(active, rc_cmdr=rc_cmdr, rc_api_key=rc_key)

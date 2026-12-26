@@ -1,4 +1,4 @@
-# EDLogistics v2.5.6 — Live Carrier Jumps & Colonization Suite
+# EDLogistics v2.5.7 — Live Carrier Jumps & Colonization Suite
 
 A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with Microsoft Edge WebView2. Monitor Fleet Carrier and Squadron Carrier jump timers in real time, coordinate Galtean Dispatch or Local Dispatch operations, run multi-carrier Group Ops on Atlas/GDR, plan multi-carrier colonization loads, plot Neutron and Colonization routes, and manage hauling manifests, system builds, System View, and Nexus chains with Raven Colonial, Ananke/Atlas, EDDN, and EDSM integration.
 
@@ -50,7 +50,7 @@ A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with M
 1. **Operating System**: Windows 10 or Windows 11 (64-bit).
 2. **Microsoft Edge WebView2 Runtime**: Pre-installed on Windows 11 and most Windows 10 systems. If the app does not open, install the **Evergreen Standalone Installer** from Microsoft's WebView2 Runtime download page.
 3. **Extract the Archive**:
-   - Extract the entire `EDLogistics-v2.5.6.zip` folder to a **writable** location (for example, `C:\Games\EDLogistics\` or your Desktop).
+   - Extract the entire `EDLogistics-v2.5.7.zip` folder to a **writable** location (for example, `C:\Games\EDLogistics\` or your Desktop).
    - If you extract into a read-only location such as `C:\Program Files\`, EDLogistics automatically stores settings and logs in `%LOCALAPPDATA%\EDLogistics\`.
 4. **Launch**:
    - Double-click `EDLogistics.exe`.

@@ -1,4 +1,4 @@
-# EDLogistics v2.5.6 — User Guide
+# EDLogistics v2.5.7 — User Guide
 
 Welcome to **EDLogistics**, a GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with Microsoft Edge WebView2. This guide walks you through installation, initial setup, auto-updates, Themes, Community Data Sync, Fleet Management (Dashboard & Dispatch), Carrier Load Mission Planner, Colonization Suite (Carrier Load, System Build, System View, Nexus, Group Op), Navigation (Colonization & Neutron), and troubleshooting.
 
@@ -11,12 +11,12 @@ Welcome to **EDLogistics**, a GPU-accelerated Windows desktop dashboard for **El
 - **WebView2 Runtime**: Pre-installed on Windows 11 and most Windows 10 systems. If EDLogistics does not open, install the **Evergreen Standalone Installer** from Microsoft's WebView2 Runtime download page.
 
 ### Extracting & Unblocking
-1. Download `EDLogistics-v2.5.6.zip`.
+1. Download `EDLogistics-v2.5.7.zip`.
 2. **Unblock the archive** (recommended before extracting so Windows does not block `.dll` files):
-   - Right-click `EDLogistics-v2.5.6.zip` → **Properties** → check **Unblock** → **Apply**, **or**
+   - Right-click `EDLogistics-v2.5.7.zip` → **Properties** → check **Unblock** → **Apply**, **or**
    - Run in PowerShell:
      ```powershell
-     Unblock-File .\EDLogistics-v2.5.6.zip
+     Unblock-File .\EDLogistics-v2.5.7.zip
      ```
 3. Extract the entire folder to a **writable** location (e.g., `C:\Games\EDLogistics\` or your Desktop).
    - *Note*: If you extract into a read-only folder such as `C:\Program Files\`, EDLogistics automatically stores settings and logs in `%LOCALAPPDATA%\EDLogistics\`.
