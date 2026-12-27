@@ -26,7 +26,7 @@ A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with M
 ### Earlier
 
 - **Group Op Speedrun Coordinator & Admin Panel (`group_op_sync.py`)**:
-  - Connects to `https://gdr.projectgaltea.org/api/group-op` (or a Google Apps Script Web App URL) with optional `X-Api-Key` support.
+  - Connects to `https://gdr.projectgaltea.org/api/group-op` with optional `X-Api-Key` support.
   - **Create / Close Group Op** directly from the UI (with Raven Colonial build prefill, pack mode, lease settings, and optional sealed Discord webhook).
   - **Admin Panel** for organizers: adjust lease times, pack mode, targets, carrier tiers/active toggles, stock baseline & test-op reset, **Raven Colonial Import** (preview & apply targets/carriers/stock), and per-assignment **Release** / **Reassign**.
   - Auto-detects multibox commanders and `Loadout` cargo capacities, supports batched **Claim Manifests (All Selected Ships)** and per-ship carrier overrides, automates live journal **Pickup** (`MarketBuy` / `Cargo.json`), **Deliver** (`ColonisationContribution` with **Auto-Claim Next**), and **Depot Reconcile** (`ColonisationConstructionDepot`), and provides an **Emergency Drop / SOS** modal (with auto-`Died` detection).
@@ -85,8 +85,9 @@ A GPU-accelerated Windows desktop dashboard for **Elite Dangerous** built with M
 ### Dispatch (Galtean Dispatch Portal & Local Dispatch)
 - **API Key & Non-Member Local Dispatch**: Connect your Galtean Dispatch API key in **Galtean Dispatch**, or use **Dispatch** (Local Dispatch) with Raven Colonial and **Load Mission Planner**.
 - **Fleet Status & Assignments**: Group carriers by **Free / Loaded / Busy**, sort alphabetically or by last activity, view live location/body/jump/cooldown, **View Hub**, **Set Route** + **✓ Route Set**, **✓ Market set** / **Market not set** badges, **Route To Hub** / **Request Reload**, **Undeploy**, and **Actions**.
-- **Available Hub Jobs**: Claim jobs with free carriers, inspect **Commodities**, **Request Reload**, **Define Route**, **Mark Deployed**, **Hub Stats**, and **Planned Carrier Load Missions** created from **Load Mission Planner** (which now also includes an **Active Missions** tab to manage existing `fc_loading` pages).
-- **Bridge Route, Reload Queue & Defaults**: Set a user-defined **Last Hub**, view active-build progress and click **Build**, deploy **Set Carrier Route to Bridge** (`NavRoute.json` coordinate capture & 500 LY hop plotting), open **Open Reload Queue**, and configure **Reload Defaults & Carrier Raven Links**.
+- **Available Hub Jobs**: Claim jobs with free carriers, inspect **Commodities**, **Request Reload**, **Mark Deployed**, **Hub Stats**, and **Planned Carrier Load Missions** created from **Load Mission Planner** (which now also includes an **Active Missions** tab to manage existing `fc_loading` pages).
+- **Bridge Route, Reload Queue & Defaults**: **One-click Set Route** (the app finds the last hub and 500 LY stops on the bridge, uses Ananke for legs off the bridge, and offers **Edit** / **Undo**), view active-build progress and click **Build**, open **Open Reload Queue**, and configure **Reload Defaults & Carrier Raven Links**.
+- **Fleet Finance**: Credits on each of your carriers and held by each owning commander, with carrier, commander and grand totals, read from your journals.
 
 ---
 

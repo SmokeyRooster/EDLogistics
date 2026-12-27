@@ -15,6 +15,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import os
 import math
 import random
 import re
@@ -78,6 +79,42 @@ class _AppsScriptRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class JournalCommanders:
+    """Which commander each journal file belongs to. Several games can write into one folder."""
+
+    RECENT_S = 600.0  # a journal untouched for longer no longer counts as a running game
+
+    def __init__(self) -> None:
+        self._by_path: Dict[str, str] = {}
+
+    def note(self, path: str, ev: Dict[str, Any]) -> None:
+        name = ""
+        if ev.get("event") == "Commander":
+            name = str(ev.get("Name") or "")
+        elif ev.get("event") == "LoadGame":
+            name = str(ev.get("Commander") or "")
+        if name.strip() and self._by_path.get(path) != name.strip():
+            self._by_path[path] = name.strip()
+            logger.debug("GroupOp journal %s belongs to %r", os.path.basename(path), name.strip())
+
+    def get(self, path: str) -> str:
+        return self._by_path.get(path, "")
+
+    def shared(self, folder: str, now: Optional[float] = None) -> bool:
+        """True when more than one commander has a recently written journal in this folder."""
+        now = time.time() if now is None else now
+        names = set()
+        for path, name in list(self._by_path.items()):
+            if os.path.normcase(os.path.dirname(path)) != os.path.normcase(folder):
+                continue
+            try:
+                if now - os.path.getmtime(path) <= self.RECENT_S:
+                    names.add(name.lower())
+            except OSError:
+                continue
+        return len(names) > 1
+
+
 class GroupOpSyncEngine:
     """Thread-safe coordinator for Group Op speedrun multi-carrier ops."""
 
@@ -119,8 +156,13 @@ class GroupOpSyncEngine:
         self._pickup_inflight: set[str] = set()
         self._last_reconcile_ts: float = 0.0
         self._pending_death_alerts: List[Dict[str, Any]] = []
+        # assignment id -> {commodity key: {"commodity", "qty"}} actually bought for that assignment
+        self._bought: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
         self._poll_stop = threading.Event()
+        self._poll_wake = threading.Event()  # set to read status at once (own change, or tab opened)
+        self._view_active = False            # Group Op tab showing and window not minimised
+        self._op_closed = False              # a change was refused because the op is closed
         self._poll_thread: Optional[threading.Thread] = None
 
     # ------------------------------------------------------------------
@@ -141,8 +183,8 @@ class GroupOpSyncEngine:
         if not isinstance(patch, dict):
             return self.get_config()
         with self.lock:
-            if "web_app_url" in patch:
-                self._config["web_app_url"] = str(patch.get("web_app_url") or "").strip()
+            # Group ops run only on the Project Galtea server; a saved or supplied address is ignored
+            self._config["web_app_url"] = DEFAULT_GROUP_OP_CONFIG["web_app_url"]
             if "op_code" in patch:
                 self._config["op_code"] = str(patch.get("op_code") or "").strip()
             if "discord_name" in patch:
@@ -290,7 +332,8 @@ class GroupOpSyncEngine:
                     resp_hdrs = getattr(resp, "headers", None)
                     req_id = (resp_hdrs.get("X-Request-Id") if resp_hdrs else None) or "-"
                     status_code = getattr(resp, "status", 200)
-                logger.info(
+                logger.log(
+                    logging.DEBUG if method.upper() == "GET" else logging.INFO,
                     "GroupOp %s -> HTTP %s X-Request-Id=%s (%d bytes)",
                     action_label,
                     status_code,
@@ -369,7 +412,7 @@ class GroupOpSyncEngine:
                             last_err = f"{last_err} (server asked to wait {int(delay)} s; not retrying)"
                         return {"ok": False, "error": last_err, "rate_limited": True, "retry_after": int(delay)}
                 logger.warning("GroupOp %s failed: %s", action_label, last_err)
-                return {"ok": False, "error": last_err}
+                return {"ok": False, "error": last_err, "http_status": exc.code}
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, json.JSONDecodeError, OSError) as exc:
                 raw_err = str(exc)
                 last_err = re.sub(r"op_code=[^&\s]+", "op_code=<REDACTED>", raw_err)
@@ -409,7 +452,14 @@ class GroupOpSyncEngine:
             return {"ok": False, "error": "Op Join Code is not configured."}
         payload = dict(body)
         payload["op_code"] = op_code
-        return self._request_json("POST", base_url, payload=payload, max_retries=max_retries)
+        res = self._request_json("POST", base_url, payload=payload, max_retries=max_retries)
+        if res.get("ok") and payload.get("action") != "register":
+            self._poll_wake.set()  # claim, pickup, delivery, release, admin change: read it back at once
+        elif res.get("http_status") == 409 and "closed" in str(res.get("error") or "").lower():
+            with self.lock:
+                self._op_closed = True
+            logger.info("GroupOp change refused: the op is closed; reading status once a minute")
+        return res
 
     # ------------------------------------------------------------------
     # Background Polling (20-30s Jitter)
@@ -429,6 +479,7 @@ class GroupOpSyncEngine:
 
     def stop_polling(self) -> None:
         self._poll_stop.set()
+        self._poll_wake.set()
         with self.lock:
             t = self._poll_thread
             self._poll_thread = None
@@ -436,16 +487,59 @@ class GroupOpSyncEngine:
             t.join(timeout=1.5)
         logger.debug("GroupOp background status polling stopped")
 
+    def set_view_active(self, active: bool) -> None:
+        """The UI reports whether the Group Op tab is on screen, which sets how often status is read."""
+        active = bool(active)
+        with self.lock:
+            if active == self._view_active:
+                return
+            self._view_active = active
+        logger.debug("GroupOp view %s", "visible" if active else "hidden")
+        if active:
+            self._poll_wake.set()
+
+    def _is_op_closed(self) -> bool:
+        with self.lock:
+            st = self.last_status or {}
+            flag = str(st.get("status") or "").strip().upper()
+            if flag:
+                return flag == "CLOSED"
+            if self._op_closed:
+                return True
+            # No status field from the server yet: an op closes itself once the build is complete
+            totals = st.get("totals") or {}
+            return (totals.get("remaining") == 0 and totals.get("in_flight") == 0
+                    and not st.get("active_assignments"))
+
+    def _poll_delay(self, res: Optional[Dict[str, Any]]) -> float:
+        """Seconds until the next status read (intervals agreed with the GDR server's limits)."""
+        with self.lock:
+            active = self._view_active
+        if res is not None and not res.get("ok"):
+            if res.get("rate_limited"):
+                return float(res.get("retry_after") or 10.0)
+            # No such op: asking quickly would get this address held back
+            return 60.0 if res.get("http_status") == 404 else 10.0
+        if self._is_op_closed():
+            return 60.0
+        return (5.0 if active else 15.0) + random.uniform(0.0, 1.0)
+
     def _poll_loop(self) -> None:
+        res: Optional[Dict[str, Any]] = None
         while not self._poll_stop.is_set():
-            jitter = random.uniform(20.0, 30.0)
-            if self._poll_stop.wait(jitter):
+            woken = self._poll_wake.wait(self._poll_delay(res))
+            # A very short pause lets changes made together share one read
+            if self._poll_stop.wait(0.3 if woken else 0.0):
                 break
+            self._poll_wake.clear()
             with self.lock:
                 is_conn = self.connected
             if not is_conn:
+                res = None
                 continue
-            self.fetch_status(quiet=True)
+            res = self.fetch_status(quiet=True)
+            if res.get("http_status") == 404:
+                self._emit_state_update()  # so the UI can say the op was not found
 
     # ------------------------------------------------------------------
     # State & Operations
@@ -461,7 +555,55 @@ class GroupOpSyncEngine:
                 "last_poll_ts": self.last_poll_ts,
                 "cmdr_capacities": dict(self.cmdr_capacities),
                 "pending_death_alerts": alerts,
+                "load_changes": self._load_changes(),
             }
+
+    def _load_changes(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Assignments whose purchases include something not on the manifest (call with lock held)."""
+        changes = {}
+        for a in (self.last_status.get("my_assignments") or []):
+            if not isinstance(a, dict):
+                continue
+            aid = str(a.get("id") or "").strip()
+            bought = self._bought.get(aid)
+            if not bought:
+                continue
+            manifest = {_norm_comm(m.get("commodity")) for m in (a.get("manifest") or []) if isinstance(m, dict)}
+            if any(k not in manifest for k in bought):
+                changes[aid] = [dict(v) for v in bought.values()]
+        return changes
+
+    def _track_purchase(self, cmdr: str, ev: Dict[str, Any]) -> None:
+        """Record what was really bought for this commander's active assignment."""
+        asn = self._find_my_assignment(cmdr, statuses=("CLAIMED", "IN_FLIGHT"))
+        aid = str((asn or {}).get("id") or "").strip()
+        if not aid:
+            return
+        key = _norm_comm(ev.get("Type") or ev.get("Type_Localised"))
+        try:
+            qty = int(ev.get("Count") or 0)
+            ev_mid = int(ev.get("MarketID") or 0)
+        except (TypeError, ValueError):
+            return
+        if not key or qty <= 0:
+            return
+        manifest = {_norm_comm(m.get("commodity")) for m in (asn.get("manifest") or []) if isinstance(m, dict)}
+        assigned_mid = self._get_carrier_market_id(str(asn.get("callsign") or ""))
+        if key not in manifest and not (assigned_mid and ev_mid == assigned_mid):
+            return
+        name = str(ev.get("Type_Localised") or ev.get("Type") or "").strip()
+        if name.islower():
+            name = name.title()
+        with self.lock:
+            bought = self._bought.setdefault(aid, {})
+            row = bought.get(key) or {"commodity": name, "qty": 0}
+            row["qty"] += qty
+            bought[key] = row
+        if key not in manifest:
+            logger.warning("GroupOp %s bought %d t of %r, not on assignment %s", cmdr, qty, name, aid)
+        else:
+            logger.debug("GroupOp %s bought %d t of %r for assignment %s", cmdr, qty, name, aid)
+        self._emit_state_update()
 
     def pop_death_alerts(self) -> List[Dict[str, Any]]:
         with self.lock:
@@ -551,6 +693,8 @@ class GroupOpSyncEngine:
                 "active": bool(c.get("active", True)),
             })
 
+        with self.lock:
+            self._op_closed = False
         self.update_config({
             "web_app_url": web_app_url,
             "op_code": op_code,
@@ -852,8 +996,8 @@ class GroupOpSyncEngine:
                         return {"ok": False, "error": f"Carrier {cs}: stock lists '{k}' twice."}
                     st_seen.add(k.lower())
                     q = int((line or {}).get("qty"))
-                    if not 0 <= q <= 50000:
-                        return {"ok": False, "error": f"Carrier {cs}: stock for {k} must be 0-50,000."}
+                    if not 0 <= q <= 60000:
+                        return {"ok": False, "error": f"Carrier {cs}: stock for {k} must be 0-60,000."}
                     st.append({"commodity": k, "qty": q})
                 entry["stock"] = st
                 cars.append(entry)
@@ -1042,8 +1186,8 @@ class GroupOpSyncEngine:
                     q = int(s.get("qty"))
                 except (TypeError, ValueError):
                     return {"ok": False, "error": "stock qty must be a whole number."}
-                if not name or name.lower() in seen_c or not 0 <= q <= 50000:
-                    return {"ok": False, "error": "stock lines need a unique commodity and qty 0-50000."}
+                if not name or name.lower() in seen_c or not 0 <= q <= 60000:
+                    return {"ok": False, "error": "stock lines need a unique commodity and qty 0-60000."}
                 seen_c.add(name.lower())
                 lines.append({"commodity": name, "qty": q})
             clean.append({"callsign": cs_name, "stock": lines})
@@ -1070,8 +1214,8 @@ class GroupOpSyncEngine:
                         q = int(s.get("qty"))
                     except (TypeError, ValueError):
                         return {"ok": False, "error": "stock qty must be a whole number."}
-                    if not cname or cname.lower() in seen_c or not 0 <= q <= 50000:
-                        return {"ok": False, "error": "stock lines need a unique commodity and qty 0-50000."}
+                    if not cname or cname.lower() in seen_c or not 0 <= q <= 60000:
+                        return {"ok": False, "error": "stock lines need a unique commodity and qty 0-60000."}
                     seen_c.add(cname.lower())
                     lines.append({"commodity": cname, "qty": q})
                 clean.append({"callsign": cs_name, "stock": lines})
@@ -1320,6 +1464,7 @@ class GroupOpSyncEngine:
             return
 
         if ev_name == "MarketBuy":
+            self._track_purchase(cmdr, ev)
             asn = self._find_my_assignment(cmdr, statuses=("CLAIMED",))
             if not asn:
                 return

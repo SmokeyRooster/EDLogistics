@@ -99,6 +99,11 @@ Each compact carrier card displays:
 ### Fleet Status & Assignments
 - Carriers are grouped into **Free**, **Loaded**, and **Busy** (plus **Disable** toggle on free carriers).
 - Cards show live location/body, active jump/cooldown timers, **✓ Route Set** / **✓ Market set** / **Market not set** badges, **View Hub**, **Set Route**, **Route To Hub** / **Request Reload** (swaps automatically when in the Hub system), **Undeploy**, and **Actions**.
+- Carrier badges on the Dispatch tab show **Free**, **Reload Listed**, **Loading** or **Loaded**, worked out from loading missions, open reloads and cargo aboard. Click a badge to set it by hand (also **Busy**); choose **Automatic** to undo.
+- A red warning appears at the top when a running game has no journal of its own (this can happen when two games start at once under one Windows account). Restart that game on its own.
+- **Add Reload** on a carrier in the Dispatch tab takes a pasted Raven Colonial build link and lists it in the Open Reload Queue for that carrier. If the carrier is linked to the build on Raven Colonial, progress is what is aboard it, and it shows **Loaded** when everything is. It is stored in this app only; **Remove** takes it off the list.
+- **Set Route**, **Route To Hub** and **Route** save the carrier's route in one click. The app takes the carrier's current system, adds the hubs and 500 LY points between it and the destination, and asks Ananke for any leg off the bridge or over 500 LY. The green banner shows the route with **Edit** and **Undo**. A popup only appears if the route could not be worked out.
+- **Fleet Finance** (Fleet Management) shows each owning commander's credits and carrier balances with a grand total. Figures are the latest your journals recorded, dated on each row. Squadron carriers appear only for the squadron leader, and ignored commanders are left out. **Set goals** gives each carrier a target balance (e.g. `1b` or `900m`); carriers below it show a **Transfer** button that copies the amount needed.
 
 ### Available Hub Jobs & Load Mission Planner
 - Click **Open Load Mission Planner** to auto-pack system builds across Fleet Carriers and Squadron Carriers using Raven Colonial colony costs, body matching, and **Max Build Gap** warnings.
@@ -117,9 +122,13 @@ Each compact carrier card displays:
    - **System View**: View planned/active builds, click **Go to System**, **Colonize**, **Colonize Next**, **Copy URL**, or **Build**.
    - **Nexus**: Paste `#nexus=...` to track colonization chains with compact build chips, linked carriers, **Colonize**, **Copy URL**, and **Build**.
 4. **Group Op (Multi-Carrier Speedrun Coordinator)**:
-   - Enter the **Web App / GDR URL** (`https://gdr.projectgaltea.org/api/group-op`), **Op Code**, and **Discord Name**, then click **Connect / Sync Roster**.
+   - Enter your **Op Code** (join or admin code) and **Discord Name**, then click **Connect / Sync Roster**. Group ops run on the GDR, so there is no server address to enter. **Copy Raven Link** beside the progress bar copies the build the op is using.
    - Select multibox CMDRs (auto-detected with `Loadout` cargo capacity), click **Claim Manifests (All Selected Ships)** or use per-row carrier overrides.
    - Live journals automatically fire **Pickup** (`MarketBuy` / `Cargo.json`), **Deliver** (`ColonisationContribution` with **Auto-Claim Next**), **Depot Reconcile** (`ColonisationConstructionDepot`), and **Died** auto-detection for **Emergency Drop / SOS**.
+   - If a commander buys something that is not on their assignment, a warning appears and their row shows what was actually loaded.
+   - Several games on one Windows account are each credited to their own commander.
+   - Totals refresh about every 5 seconds while the Group Op tab is showing (every 15 seconds otherwise).
+   - Carrier stock can be up to 60,000 t per commodity.
    - Organizers with an **Atlas API Key** can use **Create Op** (with Raven Colonial prefill) and the **Admin Panel** (lease/pack settings, targets, carrier tiers, **Raven Colonial Import**, test-op reset, and assignment release/reassign).
 5. **`/addscore` Bottom Bar**:
    - Select a time window (`1h`, `6h`, `12h`, `24h`, `7d`) to tally deliveries and copy `/addscore`.

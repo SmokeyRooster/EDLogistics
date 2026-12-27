@@ -50,6 +50,21 @@ try:
     from galtea_dispatch import GalteaDispatchClient, extract_carrier_callsign, mask_api_key
 except ImportError:
     GalteaDispatchClient = None  # type: ignore[assignment]
+
+try:
+    import game_watch
+except ImportError:
+    game_watch = None  # type: ignore[assignment]
+
+try:
+    from fleet_finance import FleetFinance
+except ImportError:
+    FleetFinance = None  # type: ignore[assignment]
+
+try:
+    from route_planner import derive_landmarks, plan_route, system_name
+except ImportError:
+    derive_landmarks = plan_route = system_name = None  # type: ignore[assignment]
     extract_carrier_callsign = None  # type: ignore[assignment]
     mask_api_key = None  # type: ignore[assignment]
 
@@ -72,7 +87,7 @@ except ImportError:
 import gdr_places
 
 try:
-    from group_op_sync import GroupOpSyncEngine
+    from group_op_sync import GroupOpSyncEngine, JournalCommanders
 except ImportError:
     GroupOpSyncEngine = None  # type: ignore[assignment]
 
@@ -118,7 +133,7 @@ except ImportError:
     webview = None
 
 APP_TITLE = "EDLogistics (WebView2)"
-APP_VERSION = "2.5.7"
+APP_VERSION = "2.5.8"
 RAVEN_COLONIAL_API_BASE = "https://ravencolonial.net"
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -278,6 +293,28 @@ COLONIZATION_COMMODITIES = {
     "uranium": ("Uranium", "Extraction", "orbital"),
     "water": ("Water", "Agriculture", "orbital"),
     "waterpurifiers": ("Water Purifiers", "Industrial", "orbital"),
+    # Name only: no economy is recorded for these, so station suggestions are unaffected
+    "advancedcatalysers": ("Advanced Catalysers", "", "orbital"),
+    "animalmeat": ("Animal Meat", "", "orbital"),
+    "autofabricators": ("Auto-Fabricators", "", "orbital"),
+    "basicmedicines": ("Basic Medicines", "", "orbital"),
+    "battleweapons": ("Battle Weapons", "", "orbital"),
+    "beer": ("Beer", "", "orbital"),
+    "biowaste": ("Biowaste", "", "orbital"),
+    "coffee": ("Coffee", "", "orbital"),
+    "combatstabilisers": ("Combat Stabilisers", "", "orbital"),
+    "cropharvesters": ("Crop Harvesters", "", "orbital"),
+    "fish": ("Fish", "", "orbital"),
+    "geologicalequipment": ("Geological Equipment", "", "orbital"),
+    "grain": ("Grain", "", "orbital"),
+    "liquor": ("Liquor", "", "orbital"),
+    "mineralextractors": ("Mineral Extractors", "", "orbital"),
+    "pesticides": ("Pesticides", "", "orbital"),
+    "reactivearmour": ("Reactive Armour", "", "orbital"),
+    "resonatingseparators": ("Resonating Separators", "", "orbital"),
+    "survivalequipment": ("Survival Equipment", "", "orbital"),
+    "tea": ("Tea", "", "orbital"),
+    "wine": ("Wine", "", "orbital"),
 }
 
 COMMODITY_SORT_ORDER = [
@@ -2672,6 +2709,20 @@ HTML_UI = r"""<!DOCTYPE html>
       grid-template-columns: 1fr;
     }
   }
+  .finance-total { flex:1; min-width:180px; padding:12px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg-card); }
+  .finance-total strong { display:block; margin-top:2px; font-size:24px; color:var(--fg-primary); }
+  #finance-list { display:grid; grid-template-columns:repeat(auto-fill, minmax(330px, 1fr)); gap:12px; align-items:start; }
+  .finance-group { border:1px solid var(--border); border-radius:8px; background:var(--bg-card); overflow:hidden; }
+  .finance-head { display:flex; justify-content:space-between; align-items:baseline; gap:10px; padding:10px 14px; border-bottom:1px solid var(--border); font-size:15px; font-weight:700; color:var(--fg-primary); }
+  .finance-row { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:8px 14px; font-size:14px; color:var(--fg-primary); }
+  .finance-row:nth-child(odd) { background:rgba(148,163,184,0.07); }
+  .finance-row .sub { display:block; font-size:11px; color:var(--muted); }
+  .finance-row .amt { white-space:nowrap; font-weight:600; font-variant-numeric:tabular-nums; }
+  .finance-old { color:#fde047; }
+  .finance-side { display:flex; flex-direction:column; align-items:flex-end; gap:3px; }
+  .finance-link { background:none; border:0; padding:0; font-size:11px; color:var(--muted); cursor:pointer; text-decoration:underline; }
+  .finance-copy { background:none; border:1px solid var(--border); border-radius:4px; padding:1px 6px; font-size:11px; color:var(--accent); cursor:pointer; white-space:nowrap; }
+  .finance-goal { width:110px; padding:2px 6px; font-size:12px; text-align:right; border:1px solid var(--border); border-radius:4px; background:var(--bg); color:var(--fg-primary); }
   .dispatch-pane {
     display: flex;
     flex-direction: column;
@@ -2727,6 +2778,8 @@ HTML_UI = r"""<!DOCTYPE html>
     border: 1px solid var(--border);
     text-transform: uppercase;
   }
+  select.dispatch-badge { cursor:pointer; font-family:inherit; }
+  select.dispatch-badge option { background:var(--bg-card); color:var(--fg-primary); }
   .dispatch-badge.free { color: #86efac; border-color: rgba(134, 239, 172, 0.45); background: rgba(34, 197, 94, 0.12); }
   .dispatch-badge.busy { color: #fb923c; border-color: rgba(251, 146, 60, 0.45); background: rgba(249, 115, 22, 0.12); }
   .dispatch-badge.inactive { color: var(--muted); border-color: rgba(148, 163, 184, 0.35); background: rgba(148, 163, 184, 0.08); }
@@ -3328,6 +3381,10 @@ HTML_UI = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="app">
+  <div id="journal-warning" role="alert" style="display:none;justify-content:space-between;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid #f87171;background:rgba(239,68,68,0.16);color:#fecaca;font-size:12px;">
+    <span id="journal-warning-text"></span>
+    <button type="button" class="btn btn-sm" onclick="dismissJournalWarning()">Dismiss</button>
+  </div>
   <div id="uncovered-banner" style="display:none;flex-direction:column;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--bg-select);"></div>
   <div class="tabs">
     <div class="tabs-left">
@@ -3381,6 +3438,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <button type="button" id="fleet-mode-btn-dashboard" class="mode-btn active" onclick="setFleetMode('dashboard')">Dashboard</button>
         <button type="button" id="fleet-mode-btn-local-dispatch" class="mode-btn" onclick="setFleetMode('local_dispatch')">Dispatch</button>
         <button type="button" id="fleet-mode-btn-dispatch" class="mode-btn" onclick="setFleetMode('dispatch')">Galtean Dispatch</button>
+        <button type="button" id="fleet-mode-btn-finance" class="mode-btn" onclick="setFleetMode('finance')">Fleet Finance</button>
       </div>
     </div>
     <div id="fleet-dashboard-view" style="display:flex;flex-direction:column;flex:1;min-height:0;">
@@ -3402,6 +3460,23 @@ HTML_UI = r"""<!DOCTYPE html>
     </div>
     <div id="cards-list" class="cards"></div>
     </div>
+    <div id="fleet-finance-view" style="display:none;flex-direction:column;flex:1;min-height:0;gap:10px;overflow-y:auto;">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <div class="finance-total"><div class="card-sub">On carriers</div><strong id="finance-carrier-total">—</strong></div>
+        <div class="finance-total"><div class="card-sub">Held by commanders</div><strong id="finance-commander-total">—</strong></div>
+        <div class="finance-total"><div class="card-sub">Grand total</div><strong id="finance-grand-total">—</strong></div>
+      </div>
+      <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div id="finance-status" class="card-sub">Reading journals...</div>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <button type="button" id="finance-goals-btn" class="finance-link" onclick="toggleFinanceGoals()">Set goals</button>
+          <label class="card-sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="finance-exact" onchange="refreshFleetFinance()" /> Exact figures</label>
+        </div>
+      </div>
+      <div id="finance-list"></div>
+      <div class="card-sub">Balances are the latest your journals recorded: carriers when Carrier Management was opened or credits were transferred, commanders at login or transfer. Squadron carriers are listed only for the squadron leader. Ignored commanders are left out. B = billion, M = million; hover a row for the exact figure and date.</div>
+    </div>
+
     <div id="fleet-dispatch-view" style="display:none;flex-direction:column;flex:1;min-height:0;gap:10px;">
       <div class="toolbar">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -3442,7 +3517,6 @@ HTML_UI = r"""<!DOCTYPE html>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <span id="dispatch-hub-summary" class="card-sub"></span>
                 <button type="button" id="btn-dispatch-hub-stats" class="btn btn-sm" onclick="event.stopPropagation(); openGalteaHubStatsModal()" title="View aggregated commodity statistics across all hub jobs from Raven Colonial">Hub Stats</button>
-                <button type="button" id="btn-dispatch-hub-route" class="btn btn-sm" onclick="event.stopPropagation(); openGalteaDefaultHubRouteModal()" title="Define the shared route applied by Set Route buttons">Define Route</button>
                 <select id="dispatch-hub-select" onclick="event.stopPropagation()" onchange="onDispatchHubChanged(this.value)" style="max-width:210px;padding:3px 8px;border-radius:6px;border:1px solid var(--border);font-size:12px;">
                   <option value="">No hubs loaded</option>
                 </select>
@@ -3456,12 +3530,6 @@ HTML_UI = r"""<!DOCTYPE html>
             <div class="dispatch-panel-hdr collapsible" onclick="toggleDispatchSection('bridge', event)">
               <span class="dispatch-panel-title"><span class="dispatch-collapse-icon">&#9662;</span> Bridge Route</span>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;" onclick="event.stopPropagation()">
-                <label for="dispatch-last-hub-input" class="card-sub" style="margin:0;color:#7dd3fc;font-weight:600;">Last Hub:</label>
-                <input id="dispatch-last-hub-input" type="text" placeholder="Enter Last Hub system..." style="width:175px;padding:3px 7px;border-radius:6px;border:1px solid rgba(125,211,252,0.4);background:rgba(15,23,42,0.55);color:var(--fg-primary);font-size:12px;" onkeydown="if(event.key==='Enter'){event.preventDefault();saveDispatchLastHub(this.value);}" onchange="saveDispatchLastHub(this.value)" />
-                <button type="button" class="btn btn-sm" style="padding:2px 8px;" onclick="saveDispatchLastHub(document.getElementById('dispatch-last-hub-input')?.value || '')">Set</button>
-                <label for="dispatch-500ly-input" class="card-sub" style="margin:0;color:#38bdf8;font-weight:600;">500LY:</label>
-                <input id="dispatch-500ly-input" type="text" placeholder="Enter 500LY system..." style="width:175px;padding:3px 7px;border-radius:6px;border:1px solid rgba(56,189,248,0.4);background:rgba(15,23,42,0.55);color:var(--fg-primary);font-size:12px;" onkeydown="if(event.key==='Enter'){event.preventDefault();saveDispatch500ly(this.value);}" onchange="saveDispatch500ly(this.value)" />
-                <button type="button" class="btn btn-sm" style="padding:2px 8px;" onclick="saveDispatch500ly(document.getElementById('dispatch-500ly-input')?.value || '')">Set</button>
                 <span id="dispatch-bridge-progress" class="card-sub"></span>
               </div>
             </div>
@@ -3519,7 +3587,6 @@ HTML_UI = r"""<!DOCTYPE html>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <span id="local-dispatch-hub-summary" class="card-sub"></span>
                 <button type="button" id="btn-local-dispatch-hub-stats" class="btn btn-sm" onclick="event.stopPropagation(); openLocalHubStatsModal()" title="View aggregated commodity statistics across active builds in this system">Hub Stats</button>
-                <button type="button" id="btn-local-dispatch-hub-route" class="btn btn-sm" onclick="event.stopPropagation(); openGalteaDefaultHubRouteModal()" title="Define the shared route applied by Set Route buttons">Define Route</button>
                 <input type="text" id="local-dispatch-sys-input" class="rc-input" placeholder="Star System..." style="width:140px;padding:3px 7px;font-size:12px;" onclick="event.stopPropagation()" onkeydown="if(event.key==='Enter'){event.stopPropagation();loadLocalDispatchSystemFromInput();}" />
                 <button type="button" class="btn btn-sm" onclick="event.stopPropagation(); loadLocalDispatchSystemFromInput()">Load</button>
               </div>
@@ -3777,7 +3844,6 @@ HTML_UI = r"""<!DOCTYPE html>
           </summary>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <input type="text" id="gop-web-app-url" class="rc-input" style="flex:2;min-width:220px;" placeholder="Group Op server URL (default: https://gdr.projectgaltea.org/api/group-op)" title="Leave blank to use the Project Galtea server. Legacy Apps Script /exec URLs still work." />
               <input type="password" id="gop-op-code" class="rc-input" style="width:190px;" placeholder="Op Join Code or Admin Code" title="Member codes join an op. An organizer admin code (needs an Atlas API key in Setup) unlocks the Organizer Admin Panel." />
               <input type="text" id="gop-discord-name" class="rc-input" style="width:150px;" placeholder="Discord Name" />
               <button type="button" class="btn btn-nexus-build" id="gop-connect-btn" onclick="connectGroupOp()">Connect / Sync Roster</button>
@@ -3911,7 +3977,7 @@ HTML_UI = r"""<!DOCTYPE html>
             <div>
               <div style="display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:12px;">Carriers (1-30, at least one PRIMARY)</strong><button type="button" class="btn btn-sm" onclick="gopcAddCar()">+ Add</button></div>
               <div id="gopc-cars" style="display:flex;flex-direction:column;gap:4px;margin-top:4px;"></div>
-              <div class="card-sub">Stock format: "Steel 800, Water 200" (0-50,000 each).</div>
+              <div class="card-sub">Stock format: "Steel 800, Water 200" (0-60,000 each).</div>
             </div>
             <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
               <label class="card-sub">Claim lease (min) <input id="gopc-lease" type="number" min="1" max="240" class="rc-input" style="width:70px;" placeholder="15" /></label>
@@ -4648,7 +4714,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
 <div id="galtea-hub-route-modal" class="modal-backdrop">
   <div class="modal" style="width:min(540px, 92vw);max-width:92vw;">
-    <h3>Set Carrier Route to Hub</h3>
+    <h3>Edit Carrier Route</h3>
     <div id="ghub-route-subtitle" class="card-sub" style="margin-bottom:8px;"></div>
     <div class="modal-field">
       <label for="ghub-route-start">Current System (1st hop)</label>
@@ -4660,8 +4726,8 @@ HTML_UI = r"""<!DOCTYPE html>
       <div id="ghub-route-freq-btns" style="display:flex;flex-wrap:wrap;gap:5px;margin-top:4px;"></div>
     </div>
     <div class="modal-field">
-      <label for="ghub-route-dest">Destination Hub System (last hop)</label>
-      <input type="text" id="ghub-route-dest" placeholder="Hub system name" />
+      <label for="ghub-route-dest">Destination System (last hop)</label>
+      <input type="text" id="ghub-route-dest" placeholder="Destination system name" />
     </div>
     <div class="modal-field">
       <label for="ghub-route-body">Destination Body (final jump)</label>
@@ -4670,103 +4736,17 @@ HTML_UI = r"""<!DOCTYPE html>
     <div id="ghub-route-status" class="card-sub" style="min-height:18px;margin-bottom:6px;"></div>
     <div class="modal-actions">
       <button type="button" class="btn" onclick="closeGalteaHubRouteModal()">Cancel</button>
-      <button type="button" class="btn btn-nexus-build" id="ghub-route-submit-btn" onclick="submitGalteaHubRoute()">Set Route</button>
+      <button type="button" class="btn btn-nexus-build" id="ghub-route-submit-btn" onclick="submitGalteaHubRoute()">Save Route</button>
     </div>
   </div>
 </div>
 
-<div id="galtea-bridge-route-modal" class="modal-backdrop">
-  <div class="modal" style="width:min(620px, 94vw);max-width:94vw;max-height:88vh;overflow-y:auto;">
-    <h3 id="gbridge-route-modal-title">Set Carrier Route to Bridge</h3>
-    <div id="gbridge-route-carrier-select-wrap" class="modal-field" style="display:none;margin-bottom:6px;">
-      <label for="gbridge-route-carrier-select">Carrier (Route Only &mdash; No Deploy)</label>
-      <select id="gbridge-route-carrier-select" onchange="onGalteaBridgeCarrierSelectChange()"></select>
-    </div>
-    <div id="gbridge-route-carrier" class="card-sub" style="margin-bottom:2px;"></div>
-    <div id="gbridge-route-dest-label" class="card-sub" style="margin-bottom:10px;font-weight:600;color:var(--fg-primary);"></div>
-    <div class="modal-field" style="border:1px solid var(--border);border-radius:6px;padding:8px;background:var(--bg);">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
-        <label style="margin:0;font-weight:600;color:var(--fg-primary);">Location &amp; 500 LY Range Status</label>
-        <button type="button" class="btn btn-sm" onclick="recheckBridgeRouteCoords()">Re-check NavRoute.json</button>
-      </div>
-      <div id="gbridge-coords-status" class="card-sub" style="line-height:1.45;">Checking cached coordinates...</div>
-    </div>
-    <div class="modal-field">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;gap:8px;">
-        <label for="gbridge-route-hops" style="margin:0;">Route Waypoints (one system per line)</label>
-        <button type="button" class="btn btn-sm" onclick="resetBridgeRouteDefaultHops()">Reset to Default</button>
-      </div>
-      <textarea id="gbridge-route-hops" rows="5" style="width:100%;resize:vertical;" placeholder="Current System&#10;Waypoint System&#10;Target Bridge System" oninput="renderBridgeCoordsStatus()"></textarea>
-      <div style="margin-top:6px;">
-        <div class="card-sub" style="margin-bottom:4px;">Frequent Route Systems (click to add to route):</div>
-        <div id="gbridge-route-freq-btns" style="display:flex;flex-wrap:wrap;gap:5px;"></div>
-      </div>
-    </div>
-    <details class="modal-field" style="border:1px solid var(--border);border-radius:6px;padding:8px;background:var(--bg);">
-      <summary style="cursor:pointer;font-weight:600;color:var(--fg-primary);font-size:12px;">Ananke Route Calculator (ananke.projectgaltea.org)</summary>
-      <div style="margin-top:8px;">
-        <div style="display:flex;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
-          <div style="flex:1;min-width:160px;display:flex;flex-direction:column;gap:3px;">
-            <label for="gbridge-calc-start" style="font-size:11px;">Start System</label>
-            <input type="text" id="gbridge-calc-start" list="ananke-system-list" placeholder="e.g. Sol" oninput="scheduleAnankeAutocomplete(this.value)" />
-          </div>
-          <div style="flex:1;min-width:160px;display:flex;flex-direction:column;gap:3px;">
-            <label for="gbridge-calc-dest" style="font-size:11px;">Destination</label>
-            <input type="text" id="gbridge-calc-dest" list="ananke-system-list" placeholder="Bridge system" oninput="scheduleAnankeAutocomplete(this.value)" />
-          </div>
-        </div>
-        <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-          <div style="flex:1;min-width:85px;display:flex;flex-direction:column;gap:3px;">
-            <label for="gbridge-calc-cargo" style="font-size:11px;">Used Cargo (t)</label>
-            <input type="number" id="gbridge-calc-cargo" min="0" value="0" />
-          </div>
-          <div style="flex:1;min-width:85px;display:flex;flex-direction:column;gap:3px;">
-            <label for="gbridge-calc-fuel" style="font-size:11px;">Tank Fuel (t)</label>
-            <input type="number" id="gbridge-calc-fuel" min="0" value="1000" />
-          </div>
-          <div style="flex:1;min-width:85px;display:flex;flex-direction:column;gap:3px;">
-            <label for="gbridge-calc-stored" style="font-size:11px;">Stored Tritium (t)</label>
-            <input type="number" id="gbridge-calc-stored" min="0" value="0" />
-          </div>
-          <div style="flex:1;min-width:120px;display:flex;flex-direction:column;gap:3px;">
-            <label for="gbridge-calc-type" style="font-size:11px;">Carrier Type</label>
-            <select id="gbridge-calc-type" style="background:var(--bg-card);color:var(--fg-primary);border:1px solid var(--border);border-radius:6px;padding:7px 8px;font-size:12px;">
-              <option value="fleet">Fleet Carrier</option>
-              <option value="squadron">Squadron Carrier</option>
-            </select>
-          </div>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-sm" id="gbridge-calc-btn" onclick="calculateBridgeAnankeRoute()">Plot via Ananke</button>
-          <button type="button" class="btn btn-sm" id="gbridge-calc-cancel-btn" onclick="cancelBridgeAnankeRoute()" disabled>Cancel</button>
-          <label style="font-size:12px;color:var(--fg-muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
-            <input type="checkbox" id="gbridge-calc-astar" /> Optimize (A*)
-          </label>
-          <span id="gbridge-calc-status" class="card-sub" style="flex:1;"></span>
-        </div>
-      </div>
-    </details>
-    <div id="gbridge-route-status" class="card-sub" style="min-height:18px;margin-bottom:6px;"></div>
-    <div class="modal-actions">
-      <button type="button" class="btn" onclick="closeGalteaBridgeRouteModal()">Cancel</button>
-      <button type="button" class="btn btn-nexus-build" id="gbridge-route-submit-btn" onclick="submitGalteaBridgeRoute()">Set Carrier Route</button>
-    </div>
-  </div>
-</div>
-
-<div id="galtea-hub-default-route-modal" class="modal-backdrop" onclick="if (event.target === this) closeGalteaDefaultHubRouteModal()">
-  <div class="modal" style="width:min(540px, 92vw);max-width:92vw;">
-    <h3>Define Shared Hub Route</h3>
-    <div class="card-sub" style="margin-bottom:8px;">Define the hub-to-hub route (one system per line, from origin hub to destination hub). Clicking Set Route on any loaded carrier in Hub Jobs will apply this route directly (with that carrier's destination body). Leave empty to use the per-carrier route prompt.</div>
-    <div class="modal-field">
-      <label for="ghub-def-route-lines">Route Systems (one per line)</label>
-      <textarea id="ghub-def-route-lines" rows="5" style="width:100%;resize:vertical;" placeholder="Origin Hub System&#10;Intermediate System (optional)&#10;Destination Hub System"></textarea>
-      <div id="ghub-def-route-freq-btns" style="display:flex;flex-wrap:wrap;gap:5px;margin-top:4px;"></div>
-    </div>
-    <div id="ghub-def-route-status" class="card-sub" style="min-height:18px;margin-bottom:6px;"></div>
-    <div class="modal-actions">
-      <button type="button" class="btn" onclick="closeGalteaDefaultHubRouteModal()">Cancel</button>
-      <button type="button" class="btn btn-nexus-build" id="ghub-def-route-save-btn" onclick="saveGalteaDefaultHubRoute()">Save Route</button>
+<div id="galtea-route-pick-modal" class="modal-backdrop" onclick="if (event.target === this) closeRoutePickModal()">
+  <div class="modal" style="width:min(420px, 92vw);max-width:92vw;max-height:80vh;overflow-y:auto;">
+    <h3 id="groute-pick-title">Route which carrier?</h3>
+    <div id="groute-pick-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+    <div class="modal-actions" style="margin-top:8px;">
+      <button type="button" class="btn" onclick="closeRoutePickModal()">Cancel</button>
     </div>
   </div>
 </div>
@@ -7709,6 +7689,30 @@ HTML_UI = r"""<!DOCTYPE html>
     );
   }
 
+  function loadProgressBar(pct, label = "") {
+    const value = Math.max(0, Math.min(100, Number(pct || 0)));
+    return `<div style="display:flex;align-items:center;gap:8px;">
+      ${label ? `<span class="card-sub" style="white-space:nowrap;">${escAttr(label)}</span>` : ""}
+      <div class="build-progress-track" style="flex:1;min-width:80px;" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}">
+        <div style="height:100%;width:${value}%;background:${value >= 100 ? "#34d399" : "#38bdf8"};"></div>
+      </div>
+      <span class="card-sub" style="min-width:44px;text-align:right;">${value.toFixed(1)}%</span>
+    </div>`;
+  }
+
+  // Bars for loads this carrier is part way through.
+  function _carrierLoadBars(cs) {
+    const missions = (localDispatchHubData?.missions || [])
+      .filter(m => String(m.linked_callsign || "").toUpperCase() === cs && !["loaded", "deployed", "linked_to_build"].includes(m.status))
+      .map(m => loadProgressBar(m.load_pct, m.mission_name || "Loading mission"));
+    // Only reloads whose cargo is known: otherwise the figure is deliveries, not loading.
+    const reloads = localReloadBuildsData
+      .filter(b => b.on_carrier && !b.loaded && !b.complete && !_localClosedReloads[_getLocalReloadKey(b)]
+        && (b.linked_fcs || []).some(fc => String(extractCallsignJs(fc.name || fc.displayName || "") || "").toUpperCase() === cs))
+      .map(b => loadProgressBar(b.progress_pct, b.build_name || "Reload"));
+    return missions.concat(reloads).join("");
+  }
+
   function renderCarrierLiveSummary(meta) {
     if (meta !== undefined) carrierLiveMeta = meta || null;
     const el = document.getElementById("carrier-live-summary");
@@ -7774,6 +7778,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <span><span style="color:var(--fg-muted);">Linked Carrier:</span> ${carrierHtml}</span>
         ${tonnageHtml}
       </div>
+      ${hasTonnage && neededTons > 0 ? loadProgressBar(Math.floor(deliveredTons * 1000 / neededTons) / 10) : ""}
       <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;">
         <span><span style="color:var(--fg-muted);">Linked Commanders (${cmdrs.length}):</span> ${cmdrsHtml}</span>
         <span>${otherHtml}</span>
@@ -9782,7 +9787,7 @@ HTML_UI = r"""<!DOCTYPE html>
   let _galteaPendingIdemKey = null;
 
   function setFleetMode(mode) {
-    fleetMode = (mode === "dispatch" || mode === "local_dispatch") ? mode : "dashboard";
+    fleetMode = (mode === "dispatch" || mode === "local_dispatch" || mode === "finance") ? mode : "dashboard";
     const dashBtn = document.getElementById("fleet-mode-btn-dashboard");
     const localBtn = document.getElementById("fleet-mode-btn-local-dispatch");
     const dispBtn = document.getElementById("fleet-mode-btn-dispatch");
@@ -9795,6 +9800,10 @@ HTML_UI = r"""<!DOCTYPE html>
     if (dashView) dashView.style.display = fleetMode === "dashboard" ? "flex" : "none";
     if (localView) localView.style.display = fleetMode === "local_dispatch" ? "flex" : "none";
     if (dispView) dispView.style.display = fleetMode === "dispatch" ? "flex" : "none";
+    document.getElementById("fleet-mode-btn-finance")?.classList.toggle("active", fleetMode === "finance");
+    const finView = document.getElementById("fleet-finance-view");
+    if (finView) finView.style.display = fleetMode === "finance" ? "flex" : "none";
+    if (fleetMode === "finance") refreshFleetFinance();
     if (fleetMode === "dispatch") {
       _applyDispatchCollapsedState();
       refreshDispatch(false);
@@ -9802,6 +9811,101 @@ HTML_UI = r"""<!DOCTYPE html>
       _applyDispatchCollapsedState();
       refreshLocalDispatchAll(false);
     }
+  }
+
+  let _financeBusy = false;
+  let _financeEditGoals = false;
+  let _financeHtml = "";
+
+  function toggleFinanceGoals() {
+    _financeEditGoals = !_financeEditGoals;
+    const btn = document.getElementById("finance-goals-btn");
+    if (btn) btn.textContent = _financeEditGoals ? "Done" : "Set goals";
+    refreshFleetFinance();
+  }
+
+  // "900m", "1.2b" or "1,000,000,000"; blank clears. null if unreadable.
+  function parseCredits(text) {
+    const clean = String(text || "").replace(/[,\s]|cr$/gi, "").toLowerCase();
+    if (!clean) return 0;
+    const m = clean.match(/^(\d+(?:\.\d+)?)([kmb]?)$/);
+    return m ? Math.round(Number(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2]] || 1)) : null;
+  }
+
+  async function saveFinanceGoal(input) {
+    const amount = parseCredits(input.value);
+    if (amount === null) {
+      showAppToast("Enter a goal such as 900m, 1.2b or 1000000000.", "warn");
+      return;
+    }
+    await window.pywebview.api.set_carrier_goal(input.dataset.cid, amount);
+    input.value = amount ? amount.toLocaleString() : "";
+    refreshFleetFinance();
+  }
+
+  async function refreshFleetFinance() {
+    if (_financeBusy || !(window.pywebview && window.pywebview.api && window.pywebview.api.get_fleet_finance)) return;
+    _financeBusy = true;
+    try {
+      const res = await window.pywebview.api.get_fleet_finance();
+      if (res) renderFleetFinance(res);
+    } catch (e) {
+      const st = document.getElementById("finance-status");
+      if (st) st.textContent = "Could not read fleet finances.";
+    } finally {
+      _financeBusy = false;
+    }
+  }
+
+  function renderFleetFinance(res) {
+    const exact = !!document.getElementById("finance-exact")?.checked;
+    const known = v => v !== null && v !== undefined;
+    const full = v => known(v) ? `${Number(v).toLocaleString()} cr` : "—";
+    const cr = v => {
+      if (!known(v)) return "—";
+      if (exact || Math.abs(v) < 1e6) return full(v);
+      return Math.abs(v) >= 1e9 ? `${(v / 1e9).toFixed(2)} B` : `${(v / 1e6).toFixed(1)} M`;
+    };
+    // Only figures more than two days old are dated, so stale ones stand out.
+    const age = ts => {
+      const days = ts ? Math.floor((Date.now() - Date.parse(ts)) / 86400000) : 0;
+      return days >= 2 ? `<span class="finance-old"> · ${days} days old</span>` : "";
+    };
+    const goalPart = c => {
+      if (_financeEditGoals) {
+        return `<input class="finance-goal" data-cid="${escAttr(c.id)}" placeholder="Goal" value="${c.goal ? Number(c.goal).toLocaleString() : ""}" onchange="saveFinanceGoal(this)" onkeydown="if(event.key==='Enter')this.blur()" />`;
+      }
+      const short = (c.goal || 0) - c.balance;
+      return short > 0
+        ? `<button type="button" class="finance-copy" data-copy="${short}" onclick="copyText(this.dataset.copy, this)" title="Copy the amount to transfer to reach ${full(c.goal)}">Transfer ${short.toLocaleString()} ⧉</button>`
+        : "";
+    };
+    const row = (label, sub, value, ts, available, extra = "") => `
+      <div class="finance-row" title="${escAttr([full(value), known(available) ? `Available: ${full(available)}` : "", ts ? `Recorded ${new Date(ts).toLocaleString()}` : ""].filter(Boolean).join("\n"))}">
+        <div>${escAttr(label)}<span class="sub">${escAttr(sub)}${age(ts)}</span></div>
+        <div class="finance-side"><div class="amt">${cr(value)}</div>${extra}</div>
+      </div>`;
+    const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    if (!res.ok) {
+      set("finance-status", res.error || "Fleet finance is not available.");
+      return;
+    }
+    set("finance-carrier-total", cr(res.carrier_total));
+    set("finance-commander-total", cr(res.commander_total));
+    set("finance-grand-total", cr(res.grand_total));
+    set("finance-status", res.scanning
+      ? `Reading journals... ${res.progress[0]} of ${res.progress[1]} (totals are still filling in)`
+      : (res.carrier_count ? `${res.carrier_count} carrier(s) across ${res.commanders.length} commander(s)` : "No carrier balances found yet. Open Carrier Management in game on a carrier you own (squadron carriers: as squadron leader)."));
+    const list = document.getElementById("finance-list");
+    // Redrawing while a goal is being typed would throw the text away.
+    if (!list || document.activeElement?.classList?.contains("finance-goal")) return;
+    const html = res.commanders.map(m => `
+      <div class="finance-group">
+        <div class="finance-head"><span>${escAttr(m.name)}</span><span title="${full(m.total)}">${cr(m.total)}</span></div>
+        ${row("Wallet", "Commander's credits", m.credits, m.as_of)}
+        ${m.carriers.map(c => row(c.name.replace(/^\s*\[[^\]]*\]\s*/, "") || c.name, `${c.callsign}${c.squadron ? " · squadron carrier" : " · carrier"}`, c.balance, c.as_of, c.available, goalPart(c))).join("")}
+      </div>`).join("");
+    if (html !== _financeHtml) list.innerHTML = _financeHtml = html;
   }
 
   let _dispatchCollapsedState = {};
@@ -9950,10 +10054,6 @@ HTML_UI = r"""<!DOCTYPE html>
         dispatchAutoPoll = cfg.auto_poll !== false;
         const chk = document.getElementById("dispatch-auto-poll");
         if (chk) chk.checked = dispatchAutoPoll;
-        const lhInp = document.getElementById("dispatch-last-hub-input");
-        if (lhInp && document.activeElement !== lhInp) lhInp.value = cfg.last_hub || "";
-        const l5Inp = document.getElementById("dispatch-500ly-input");
-        if (l5Inp && document.activeElement !== l5Inp) l5Inp.value = cfg.last_500ly || "";
       }
     } catch (e) {}
   }
@@ -9986,6 +10086,7 @@ HTML_UI = r"""<!DOCTYPE html>
           hubs: res.hubs || null,
           selected_hub: res.selected_hub || galteaConfig.selected_hub || "",
           hub_detail: res.hub_detail || null,
+          landmarks: res.landmarks || {},
           reloads: res.reloads || null,
           errors: Array.isArray(res.errors) ? res.errors : [],
           fetched_at: res.fetched_at || 0,
@@ -10084,7 +10185,7 @@ HTML_UI = r"""<!DOCTYPE html>
     return Array.from(byCallsign.values()).sort((a, b) => (a.name || a.callsign).localeCompare(b.name || b.callsign));
   }
 
-  function showDispatchBanner(msg, isError = false) {
+  function showDispatchBanner(msg, isError = false, actions = []) {
     const text = String(msg || "").trim();
     ["dispatch-action-banner", "local-dispatch-action-banner"].forEach(id => {
       const el = document.getElementById(id);
@@ -10098,6 +10199,15 @@ HTML_UI = r"""<!DOCTYPE html>
       el.style.borderColor = isError ? "rgba(248,113,113,0.45)" : "rgba(74,222,128,0.45)";
       el.style.color = isError ? "#fca5a5" : "#86efac";
       el.textContent = text;
+      actions.forEach(a => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn btn-sm";
+        b.style.marginLeft = "8px";
+        b.textContent = a.label;
+        b.onclick = a.run;
+        el.appendChild(b);
+      });
     });
   }
 
@@ -10206,6 +10316,14 @@ HTML_UI = r"""<!DOCTYPE html>
     return `<span style="color:#fca5a5;font-size:11px;font-weight:600;margin-left:8px;white-space:nowrap;" title="${escAttr(tip)}">Market not set</span>`;
   }
 
+  // Galtean Dispatch adds nicknames to hub names ("Dryi ... d9-5130 Meridia");
+  // the journals and Raven Colonial use the plain system name.
+  function _plainSystemName(name) {
+    const clean = String(name || "").trim();
+    const m = clean.match(/^(.* [A-Z]{2}-[A-Z] [a-h](?:\d+-)?\d+) .+$/i);
+    return m ? m[1] : clean;
+  }
+
   async function refreshHubJobMarketStatus(force = false) {
     if (_hubJobMarketBusy && !force) return;
     if (!Array.isArray(_hubJobMarketJobs) || !_hubJobMarketJobs.length) return;
@@ -10235,6 +10353,45 @@ HTML_UI = r"""<!DOCTYPE html>
   let localDispatchHubData = null;
   let localFleetSnapshot = [];
   let _localClosedReloads = {};
+  let _localCarrierStatus = {};
+
+  const LOCAL_STATUS = {
+    free: ["FREE", "free"],
+    listed: ["RELOAD LISTED", "reload-requested"],
+    loading: ["LOADING", "reload-loading"],
+    loaded: ["LOADED", "loaded"],
+    busy: ["BUSY", "busy"],
+  };
+
+  // Worked out from loading missions, the open reload queue and cargo aboard.
+  function _autoLocalStatus(cs, cargo) {
+    const missions = (localDispatchHubData?.missions || []).filter(m =>
+      String(m.linked_callsign || "").toUpperCase() === cs && m.status !== "deployed" && m.status !== "linked_to_build");
+    if (missions.some(m => m.status === "loaded")) return "loaded";
+    const open = localReloadBuildsData.filter(b => !b.complete && !_localClosedReloads[_getLocalReloadKey(b)]
+      && (b.linked_fcs || []).some(fc => String(extractCallsignJs(fc.name || fc.displayName || "") || "").toUpperCase() === cs));
+    if (open.length && open.every(b => b.loaded)) return "loaded";
+    const listed = open.length > 0;
+    if (!missions.length && !listed) return "free";
+    return Number(cargo || 0) > 0 ? "loading" : "listed";
+  }
+
+  async function setLocalCarrierStatus(select) {
+    const cs = select.dataset.cs;
+    const value = select.value;
+    select.blur();
+    if (value) _localCarrierStatus[cs] = value; else delete _localCarrierStatus[cs];
+    renderLocalDispatch();
+    await window.pywebview.api.set_local_carrier_status(cs, value);
+  }
+
+  function _localStatusSelect(cs, status, manual) {
+    const auto = manual ? "Automatic" : LOCAL_STATUS[status][0];
+    const options = Object.entries(LOCAL_STATUS).map(([key, [label]]) =>
+      `<option value="${key}" ${manual && key === status ? "selected" : ""}>${label}</option>`).join("");
+    return `<select class="dispatch-badge ld-status ${LOCAL_STATUS[status][1]}" data-cs="${escAttr(cs)}" onchange="setLocalCarrierStatus(this)" title="${manual ? "Set by hand. Choose Automatic to hand it back to the app." : "Worked out automatically. Choose a status to set it by hand."}">
+      <option value="" ${manual ? "" : "selected"}>${auto}</option>${options}</select>`;
+  }
 
   function _getLocalReloadKey(b) {
     return String((b && (b.build_id || b.build_url || b.build_name)) || "").trim();
@@ -10266,6 +10423,7 @@ HTML_UI = r"""<!DOCTYPE html>
     _saveLocalClosedReloads(next);
     console.debug("[LocalDispatch] Toggled reload closed state for", key, "=>", !!next[key]);
     renderLocalReloadQueue();
+    renderLocalDispatch();
   }
 
   async function refreshLocalFleetSnapshot() {
@@ -10298,6 +10456,7 @@ HTML_UI = r"""<!DOCTYPE html>
       console.warn("[LocalDispatch] fetch_local_dispatch_hub_jobs error:", e);
     }
     renderLocalDispatchHubJobs();
+    renderLocalDispatch();
   }
 
   async function refreshLocalDispatchAll(force = false) {
@@ -10356,7 +10515,8 @@ HTML_UI = r"""<!DOCTYPE html>
       cs = picked.cs;
       cname = picked.name;
     }
-    applyOrOpenGalteaHubRoute(cs, cname, sysName || "", destBody || "");
+    // This tab is independent of Galtean Dispatch: no bridge lookup.
+    quickSetRoute(cs, cname, sysName || "", destBody || "", "", false);
   }
 
   async function linkCarrierToLoadMission(missionId) {
@@ -11587,6 +11747,38 @@ HTML_UI = r"""<!DOCTYPE html>
     }).join("");
   }
 
+  let _reloadAddFor = "";
+  let _reloadAddDraft = "";
+
+  function toggleAddReload(callsign) {
+    _reloadAddFor = _reloadAddFor === callsign ? "" : callsign;
+    _reloadAddDraft = "";
+    renderLocalDispatch();
+    document.getElementById("local-reload-add-url")?.focus();
+  }
+
+  async function submitAddReload(input) {
+    const cs = input.dataset.cs;
+    const url = String(input.value || "").trim();
+    if (!url || input.disabled) return;
+    input.disabled = true;
+    const res = await window.pywebview.api.add_local_reload(url, cs, input.dataset.name || cs);
+    if (!res || !res.ok) {
+      input.disabled = false;
+      showAppToast((res && res.error) || "Could not add that reload.", "warn");
+      return;
+    }
+    showAppToast(`Reload added for ${input.dataset.name || cs}.`, "ok");
+    _reloadAddFor = _reloadAddDraft = "";
+    renderLocalDispatch();
+    await refreshLocalReloadQueue(true);
+  }
+
+  async function removeLocalReload(buildId) {
+    await window.pywebview.api.remove_local_reload(buildId);
+    await refreshLocalReloadQueue(true);
+  }
+
   async function refreshLocalReloadQueue(force = false) {
     if (_localReloadLoading && !force) return;
     const listEl = document.getElementById("local-dispatch-reloads-list");
@@ -11613,6 +11805,7 @@ HTML_UI = r"""<!DOCTYPE html>
     } finally {
       _localReloadLoading = false;
       renderLocalReloadQueue();
+      renderLocalDispatch();
     }
   }
 
@@ -11661,7 +11854,7 @@ HTML_UI = r"""<!DOCTYPE html>
         sysBody,
         fcLabels.length ? `FC: ${fcLabels.join(", ")}` : "",
         `${pct.toFixed(1)}%`,
-        `${remTons.toLocaleString()} t remaining`,
+        b.on_carrier ? `${remTons.toLocaleString()} t left to load` : `${remTons.toLocaleString()} t remaining`,
       ].filter(Boolean);
       const toggleBtnStyle = isClosed
         ? "background:rgba(148,163,184,0.18);color:#cbd5e1;border-color:rgba(148,163,184,0.4);"
@@ -11669,7 +11862,10 @@ HTML_UI = r"""<!DOCTYPE html>
       const tileStyle = isClosed
         ? "flex-direction:column;align-items:stretch;gap:4px;opacity:0.45;filter:grayscale(0.75);"
         : "flex-direction:column;align-items:stretch;gap:4px;";
-      const badgeHtml = isClosed
+      const state = b.complete ? "COMPLETE" : (b.loaded ? "LOADED" : "");
+      const badgeHtml = (!isClosed && state)
+        ? `<span class="dispatch-badge loaded">${state}</span>`
+        : isClosed
         ? `<span class="dispatch-badge inactive">CLOSED &bull; ${pct.toFixed(1)}%</span>`
         : `<span class="dispatch-badge reload-loading">${pct.toFixed(1)}%</span>`;
       return `
@@ -11679,8 +11875,10 @@ HTML_UI = r"""<!DOCTYPE html>
             ${badgeHtml}
           </div>
           <div class="card-sub">${escAttr(subParts.join(" | "))}</div>
+          ${!isClosed && !state ? loadProgressBar(pct) : ""}
           <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end;margin-top:2px;">
             ${reloadKey ? `<button type="button" class="btn btn-sm" style="${toggleBtnStyle}" data-rkey="${escAttr(reloadKey)}" onclick="toggleLocalReloadClosed(this.dataset.rkey)" title="${isClosed ? "Click to mark reload as Open" : "Click to mark reload as Closed"}">${isClosed ? "Closed" : "Open"}</button>` : ""}
+            ${b.manual ? `<button type="button" class="btn btn-sm" data-bid="${escAttr(b.build_id)}" onclick="removeLocalReload(this.dataset.bid)" title="Remove this added reload from the queue">Remove</button>` : ""}
             ${bUrl ? `<button type="button" class="btn btn-sm" data-url="${escAttr(bUrl)}" onclick="copyTextWithCheck(this.dataset.url, this)" title="Copy Raven Colonial Build URL">Copy URL</button>` : ""}
             ${bUrl ? `<button type="button" class="btn btn-sm" data-url="${escAttr(bUrl)}" onclick="openReloadInCarrierLoad(this.dataset.url)" title="Open in Colonization Suite -> Carrier Load">Open in Carrier Load</button>` : ""}
             ${bUrl ? `<button type="button" class="btn btn-sm btn-nexus-build" data-url="${escAttr(bUrl)}" data-title="${escAttr(bName)}" data-cs="${escAttr(matchedCs)}" data-fc="${escAttr(matchedFcName)}" onclick="openHubJobCommoditiesModal(this.dataset.url, this.dataset.title, this.dataset.cs, this.dataset.fc)" title="Open commodity requirements &amp; carrier market buy orders">Commodities</button>` : ""}
@@ -11738,8 +11936,8 @@ HTML_UI = r"""<!DOCTYPE html>
       }
     }
     _updateDispatchFleetSortBtn();
-    _updateHubDefaultRouteBtn();
-    if (!listEl) return;
+    // Redrawing would close an open status list.
+    if (!listEl || document.activeElement?.classList?.contains("ld-status")) return;
     const nowSec = Date.now() / 1000;
     const disabledMap = _loadDispatchDisabledCarriers();
     const rows = _getAllLocalDispatchCarriers().map(c => {
@@ -11748,13 +11946,16 @@ HTML_UI = r"""<!DOCTYPE html>
       const isDisabled = !!(cs && disabledMap[cs]);
       const hasJump = Number(c.departure_ts || 0) > nowSec;
       const hasCool = Number(c.cooldown_ts || 0) > nowSec;
-      const groupRank = isDisabled ? 1 : ((hasJump || hasCool) ? 2 : 0);
+      const manual = !!LOCAL_STATUS[_localCarrierStatus[cs]];
+      const status = manual ? _localCarrierStatus[cs] : _autoLocalStatus(cs, c.cargo_info?.cargo);
+      const isBusy = hasJump || hasCool || (!isDisabled && status !== "free");
+      const groupRank = isBusy ? 2 : (isDisabled ? 1 : 0);
       const lastTs = Math.max(Number(c.last_activity_ts || 0), Number(c.departure_ts || 0), Number(c.cooldown_ts || 0));
-      return { c, cs, name, isDisabled, hasJump, hasCool, groupRank, lastTs };
+      return { c, cs, name, isDisabled, hasJump, hasCool, status, manual, isBusy, groupRank, lastTs };
     });
-    const freeCount = rows.filter(r => !r.isDisabled && !r.hasJump && !r.hasCool).length;
-    const disabledCount = rows.filter(r => r.isDisabled && !r.hasJump && !r.hasCool).length;
-    const busyCount = rows.filter(r => r.hasJump || r.hasCool).length;
+    const freeCount = rows.filter(r => !r.isDisabled && !r.isBusy).length;
+    const disabledCount = rows.filter(r => r.isDisabled && !r.isBusy).length;
+    const busyCount = rows.filter(r => r.isBusy).length;
     if (sumEl) {
       sumEl.textContent = `${rows.length} carrier(s) — ${freeCount} free${disabledCount ? `, ${disabledCount} disabled` : ""}, ${busyCount} busy`;
     }
@@ -11768,17 +11969,22 @@ HTML_UI = r"""<!DOCTYPE html>
       return;
     }
     const targetSys = String((systemViewData && systemViewData.system_name) || document.getElementById("local-dispatch-sys-input")?.value || "").trim();
+    const typing = document.activeElement?.id === "local-reload-add-url";
     listEl.innerHTML = rows.map(r => {
       const c = r.c;
       const locSys = c.system || "Unknown";
       const locBody = formatShortBodyJs(locSys, c.body || "") || "Unknown";
-      let badgeHtml = `<span class="dispatch-badge ${r.isDisabled ? "inactive" : "free"}">${r.isDisabled ? "DISABLED" : "FREE"}</span>`;
+      let badgeHtml = r.isDisabled
+        ? `<span class="dispatch-badge inactive">DISABLED</span>`
+        : (r.cs ? _localStatusSelect(r.cs, r.status, r.manual) : "");
+      // While jumping or cooling down, "free" would mislead; show the other statuses alongside.
+      const workBadge = (!r.isDisabled && r.cs && (r.manual || r.status !== "free")) ? badgeHtml : "";
       let timerLine = "";
       if (r.hasJump) {
-        badgeHtml = `<span class="dispatch-badge busy">JUMPING</span>`;
+        badgeHtml = workBadge + `<span class="dispatch-badge busy">JUMPING</span>`;
         timerLine = `<div class="card-row" style="justify-content:flex-start;gap:10px;flex-wrap:wrap;"><span class="card-sub" style="color:#38bdf8;font-weight:600;">Jumping &#8594; ${escAttr(formatSystemAndBodyJs(c.destination || "Unknown", c.dest_body || ""))} &#8226; <span class="dispatch-jump-timer" data-dep-ts="${Number(c.departure_ts)}">${fmtDuration(Number(c.departure_ts) - nowSec)}</span></span></div>`;
       } else if (r.hasCool) {
-        badgeHtml = `<span class="dispatch-badge busy">COOLDOWN</span>`;
+        badgeHtml = workBadge + `<span class="dispatch-badge busy">COOLDOWN</span>`;
         timerLine = `<div class="card-row" style="justify-content:flex-start;gap:10px;flex-wrap:wrap;"><span class="card-sub" style="color:#fde047;font-weight:600;">Cooldown &#8226; <span class="dispatch-cool-timer" data-cool-ts="${Number(c.cooldown_ts)}">${fmtDuration(Number(c.cooldown_ts) - nowSec)}</span></span></div>`;
       }
       const hasTrit = c.tritium_depot !== null && c.tritium_depot !== undefined && !Number.isNaN(Number(c.tritium_depot));
@@ -11803,6 +12009,7 @@ HTML_UI = r"""<!DOCTYPE html>
             <div style="display:flex;align-items:center;gap:6px;">
               ${r.cs ? `<button type="button" class="btn btn-sm" style="${disBtnStyle}" onclick="toggleDispatchCarrierDisabled('${escAttr(r.cs)}'); renderLocalDispatch();">Disable</button>` : ""}
               ${r.cs ? `<button type="button" class="btn btn-sm ${routeArr.length ? "btn-route-set" : "btn-route-hub"}" title="${routeArr.length ? "Route is set on Dashboard (click to update)" : "Set carrier route"}" onclick="openLocalDispatchSetRoute('${escAttr(r.cs)}','${escAttr(r.name)}','${escAttr(targetSys)}','')">Set Route</button>` : ""}
+              ${r.cs ? `<button type="button" class="btn btn-sm" title="Add a reload for this carrier from a Raven Colonial link" onclick="toggleAddReload('${escAttr(r.cs)}')">Add Reload</button>` : ""}
             </div>
           </div>
           <div class="card-row" style="justify-content:flex-start;gap:10px;flex-wrap:wrap;">
@@ -11815,9 +12022,13 @@ HTML_UI = r"""<!DOCTYPE html>
             <span class="card-sub">Tritium: <span style="color:${tColor};font-weight:600;">${escAttr(tritText)}</span></span>
             <span class="card-sub">Cargo: <span style="color:var(--text);">${escAttr(cargoText)}</span></span>
           </div>
+          ${r.cs && !r.isDisabled ? _carrierLoadBars(r.cs) : ""}
           ${routeText ? `<div class="card-sub" style="color:#86efac;font-weight:600;">&#10003; Route Set: ${escAttr(routeText)}</div>` : ""}
+          ${r.cs && r.cs === _reloadAddFor ? `<input type="text" id="local-reload-add-url" class="rc-input" placeholder="Paste Raven Colonial build link" value="${escAttr(_reloadAddDraft)}" data-cs="${escAttr(r.cs)}" data-name="${escAttr(r.name)}" oninput="_reloadAddDraft=this.value" onpaste="setTimeout(() => submitAddReload(this))" onkeydown="if(event.key==='Enter')submitAddReload(this);if(event.key==='Escape')toggleAddReload(this.dataset.cs)" />` : ""}
         </div>`;
     }).join("");
+    // A background refresh redraws the cards; keep the cursor in the link box.
+    if (typing) document.getElementById("local-reload-add-url")?.focus();
   }
 
   function _getCarrierDashboardRoute(callsign) {
@@ -12002,7 +12213,7 @@ HTML_UI = r"""<!DOCTYPE html>
           const dashRouteArr = _getCarrierDashboardRoute(cs);
           const hasDashboardRoute = dashRouteArr.length > 0;
           const dashRouteText = hasDashboardRoute ? dashRouteArr.join(" -> ") : "";
-          const lastHubSys = String((galteaConfig && galteaConfig.last_hub) || "").trim();
+          const lastHubSys = String((dispatchState.landmarks || {}).last_hub || "").trim();
           const isInHubSystem = !!(lastHubSys && sysName && sysName.toLowerCase() !== "unknown" && sysName.trim().toLowerCase() === lastHubSys.toLowerCase());
           const hasHubJob = !!(p.hub && typeof p.hub === "object" && (p.hub.system_name || p.hub.carrier_code || Object.keys(p.hub).length > 0));
           return `
@@ -12014,7 +12225,7 @@ HTML_UI = r"""<!DOCTYPE html>
                   ${defPreset ? `<span class="card-sub" style="color:#7dd3fc;">Default: ${escAttr(defPreset.name)}</span>` : ""}
                 </div>
                 <div style="position:relative;display:flex;align-items:center;gap:6px;">
-                  ${(isPortalFree && !isLocallyDisabled) ? (isInHubSystem ? `<button type="button" class="btn btn-sm btn-nexus-build" onclick="openGalteaReloadModal('reload','${escAttr(cs)}','${escAttr(m.name)}')">Request Reload</button>` : `<button type="button" class="btn btn-sm ${hasDashboardRoute ? "btn-route-set" : "btn-route-hub"}" title="${hasDashboardRoute ? "Route is set on Dashboard (click to update)" : "Set route to Hub"}" onclick="openGalteaRouteToHubModal('${escAttr(cs)}','${escAttr(m.name)}','${escAttr(sysName)}')">Route To Hub</button>`) : ""}
+                  ${(isPortalFree && !isLocallyDisabled) ? (isInHubSystem ? `<button type="button" class="btn btn-sm btn-nexus-build" onclick="openGalteaReloadModal('reload','${escAttr(cs)}','${escAttr(m.name)}')">Request Reload</button>` : `<button type="button" class="btn btn-sm ${hasDashboardRoute ? "btn-route-set" : "btn-route-hub"}" title="${hasDashboardRoute ? "Route is set on Dashboard (click to update)" : "Set route to Hub"}" onclick="quickSetRoute('${escAttr(cs)}','${escAttr(m.name)}','${escAttr(lastHubSys)}','','${escAttr(sysName)}')">Route To Hub</button>`) : ""}
                   ${isPortalFree ? `<button type="button" class="btn btn-sm btn-dispatch-disable${isLocallyDisabled ? " active" : ""}" title="${isLocallyDisabled ? "Carrier disabled locally (click to re-enable)" : "Disable carrier locally (in use outside Galtean Dispatch)"}" onclick="toggleDispatchCarrierDisabled('${escAttr(cs)}')">Disable</button>` : ""}
                   <button type="button" class="btn btn-sm" onclick="toggleDispatchMenu('${escAttr(cs)}', event)">Actions &#9662;</button>
                   <div class="dispatch-menu" data-cs="${escAttr(cs)}">
@@ -12042,7 +12253,7 @@ HTML_UI = r"""<!DOCTYPE html>
                 ${portalDeploy ? `<span class="card-sub">Portal Status: <span style="color:#fb923c;">${escAttr(String(portalDeploy))}</span></span>` : ""}
                 ${portalHubLoc ? `<span class="card-sub">Hub Manifest Loc: <span style="color:#86efac;">${escAttr(String(portalHubLoc))}</span></span>` : ""}
                 ${portalHubSys ? `<button type="button" class="btn btn-sm" style="padding:1px 6px;" title="Open ${escAttr(portalHubSys)} in System View" data-sys="${escAttr(portalHubSys)}" onclick="openHubInSystemView(this.dataset.sys)">View Hub</button>` : ""}
-                ${(p.hub && portalHubLoaded && !p.hub.deployed_at && portalHubSys) ? `<button type="button" class="btn btn-sm ${hasDashboardRoute ? "btn-route-set" : "btn-route-hub"}" style="padding:1px 6px;" onclick="applyOrOpenGalteaHubRoute('${escAttr(cs)}','${escAttr(m.name)}','${escAttr(portalHubSys)}','${escAttr(portalHubBodies)}')">Set Route</button>` : ""}
+                ${(p.hub && portalHubLoaded && !p.hub.deployed_at && portalHubSys) ? `<button type="button" class="btn btn-sm ${hasDashboardRoute ? "btn-route-set" : "btn-route-hub"}" style="padding:1px 6px;" onclick="quickSetRoute('${escAttr(cs)}','${escAttr(m.name)}','${escAttr(portalHubSys)}','${escAttr(portalHubBodies)}')">Set Route</button>` : ""}
                 ${((p.hub && portalHubLoaded) || p.bridge_system) ? _renderHubMarketBadge(cs) : ""}
                 ${(p.hub && p.hub.deployed_at) ? `<button type="button" class="btn btn-sm btn-undeploy" style="padding:1px 6px;" onclick="confirmUndeployHubCarrier('${escAttr(cs)}','${escAttr(m.name)}')">Undeploy</button>` : ""}
               </div>` : ""}
@@ -12162,7 +12373,7 @@ HTML_UI = r"""<!DOCTYPE html>
               if (!j.deployed_at) {
                 const jobBodies = Array.from(new Set(buildsArr.map(b => String(b.body || "").trim()).filter(Boolean))).join(", ");
                 const hasDashboardRoute = _carrierHasDashboardRoute(cCallsign);
-                ownActionBtns += `<button type="button" class="btn btn-sm ${hasDashboardRoute ? "btn-route-set" : "btn-route-hub"}" title="${hasDashboardRoute ? "Route is set on Dashboard (click to update)" : "Set route for carrier"}" onclick="applyOrOpenGalteaHubRoute('${escAttr(cCallsign)}','${escAttr(cName)}','${escAttr(hubSysName)}','${escAttr(jobBodies)}')">Set Route</button>`;
+                ownActionBtns += `<button type="button" class="btn btn-sm ${hasDashboardRoute ? "btn-route-set" : "btn-route-hub"}" title="${hasDashboardRoute ? "Route is set on Dashboard (click to update)" : "Set route for carrier"}" onclick="quickSetRoute('${escAttr(cCallsign)}','${escAttr(cName)}','${escAttr(hubSysName)}','${escAttr(jobBodies)}')">Set Route</button>`;
                 if (hasDashboardRoute) {
                   routeSetTag = `<span style="color:#86efac;font-size:11px;font-weight:600;margin-left:8px;white-space:nowrap;">&#10003; Route Set</span>`;
                 }
@@ -12178,15 +12389,17 @@ HTML_UI = r"""<!DOCTYPE html>
                 const carrierDestSys = (liveC && liveC.destination)
                   ? String(liveC.destination)
                   : ((cm && cm.local && cm.local.destination) ? String(cm.local.destination) : "");
-                const hubNorm = hubSysName.trim().toLowerCase();
-                const isInHubSystem = !!(hubNorm && carrierCurSys && carrierCurSys.trim().toLowerCase() === hubNorm);
-                const isJumpingToHub = !!(hubNorm && carrierDestSys && carrierDestSys.trim().toLowerCase() === hubNorm);
-                const canMarkDeployed = isInHubSystem || isJumpingToHub;
-                const markTitle = isInHubSystem
-                  ? `Mark deployed at ${hubSysName}`
-                  : (isJumpingToHub
-                      ? `Mark deployed at ${hubSysName} (jump requested to ${hubSysName})`
-                      : `Carrier must be in or jumping to ${hubSysName} (currently in ${carrierCurSys || "Unknown"}${carrierDestSys ? `, jumping to ${carrierDestSys}` : ""})`);
+                const hubNorm = _plainSystemName(hubSysName).toLowerCase();
+                const isInHubSystem = !!(hubNorm && _plainSystemName(carrierCurSys).toLowerCase() === hubNorm);
+                const isJumpingToHub = !!(hubNorm && _plainSystemName(carrierDestSys).toLowerCase() === hubNorm);
+                // Without a Raven Colonial manifest there is nothing to check the market against.
+                const marketSet = !j.raven_url || !!(_hubJobMarketStatus[cCallsign] || {}).market_set;
+                const canMarkDeployed = marketSet && (isInHubSystem || isJumpingToHub);
+                const markTitle = !(isInHubSystem || isJumpingToHub)
+                  ? `Request a jump to ${hubSysName} first (currently in ${carrierCurSys || "Unknown"}${carrierDestSys ? `, jumping to ${carrierDestSys}` : ""})`
+                  : (!marketSet
+                      ? "Set the carrier market first"
+                      : `Mark deployed at ${hubSysName}${isInHubSystem ? "" : " (jump requested)"}`);
                 ownActionBtns += `<button type="button" class="btn btn-sm ${canMarkDeployed ? "btn-nexus-build" : "btn-mark-deployed-disabled"}" ${canMarkDeployed ? "" : "disabled"} title="${escAttr(markTitle)}" onclick="runGalteaHubCarrierAction('deployed','${escAttr(cCallsign)}')">Mark Deployed</button>`;
               } else {
                 ownActionBtns += `<button type="button" class="btn btn-sm btn-undeploy" onclick="confirmUndeployHubCarrier('${escAttr(cCallsign)}','${escAttr(cName)}')">Undeploy</button>`;
@@ -12219,14 +12432,6 @@ HTML_UI = r"""<!DOCTYPE html>
     }
 
     // Bridge Route
-    const lhInp = document.getElementById("dispatch-last-hub-input");
-    if (lhInp && document.activeElement !== lhInp) {
-      lhInp.value = galteaConfig.last_hub || "";
-    }
-    const l5Inp = document.getElementById("dispatch-500ly-input");
-    if (l5Inp && document.activeElement !== l5Inp) {
-      l5Inp.value = galteaConfig.last_500ly || "";
-    }
     const bridgeProgEl = document.getElementById("dispatch-bridge-progress");
     const bridgeEl = document.getElementById("dispatch-bridge-list");
     const bData = dispatchState.bridge || {};
@@ -12342,7 +12547,7 @@ HTML_UI = r"""<!DOCTYPE html>
       let firstUndeployedIdx = annotated.findIndex(it => !it.isCompleted && !it.isDeployed);
       if (firstUndeployedIdx < 0) firstUndeployedIdx = annotated.length;
 
-      const userLastHub = String(galteaConfig.last_hub || "").trim();
+      const userLastHub = String((dispatchState.landmarks || {}).last_hub || "").trim();
       const userLastHubLower = userLastHub.toLowerCase();
       const lastHubIdx = userLastHubLower ? annotated.findIndex(it => it.sLower === userLastHubLower) : -1;
       const lastHubName = userLastHub;
@@ -12438,7 +12643,7 @@ HTML_UI = r"""<!DOCTYPE html>
         if (topHub) displayItems.push(topHub);
         displayItems.push(...rest);
       }
-      const user500ly = String(galteaConfig.last_500ly || "").trim();
+      const user500ly = String((dispatchState.landmarks || {}).last_500ly || "").trim();
       const user500lyLower = user500ly.toLowerCase();
       if (user500ly && !displayItems.some(d => d.sLower === user500lyLower)) {
         const idx500InAnn = annotated.findIndex(it => it.sLower === user500lyLower);
@@ -12461,15 +12666,6 @@ HTML_UI = r"""<!DOCTYPE html>
         const insertAt = (displayItems[0] && displayItems[0]._isTopHub) ? 1 : 0;
         displayItems.splice(insertAt, 0, entry500);
       }
-      const list500Name = (
-        displayItems.length >= 2 &&
-        displayItems[0] && displayItems[0]._isTopHub &&
-        displayItems[1] && displayItems[1].is500ly && displayItems[1].sName
-      ) ? displayItems[1].sName : "";
-      window._bridgeRouteToHub500ly = list500Name
-        ? [list500Name]
-        : (user500ly ? [user500ly] : []);
-
       const missingNickNames = [];
       for (const it of displayItems) {
         const inlineNick = String((it.sObj && (it.sObj.nickname || it.sObj.system_nickname)) || "").trim();
@@ -12489,14 +12685,7 @@ HTML_UI = r"""<!DOCTYPE html>
       if ((!window._bridgeCoordsSyncedOnce || window._bridgeKeptSig !== keptSig) && window.pywebview && window.pywebview.api && window.pywebview.api.sync_bridge_coords) {
         window._bridgeKeptSig = keptSig;
         window._bridgeCoordsSyncedOnce = true;
-        window.pywebview.api.sync_bridge_coords(keptNames).then(res => {
-          if (res && res.ok && res.coords && typeof res.coords === "object") {
-            window._bridgeCoordsMap = res.coords;
-            if (document.getElementById("galtea-bridge-route-modal")?.classList.contains("open")) {
-              renderBridgeCoordsStatus();
-            }
-          }
-        }).catch(() => {});
+        window.pywebview.api.sync_bridge_coords(keptNames).catch(() => {});
       }
 
       if (!galteaConfig.has_api_key) {
@@ -12564,16 +12753,8 @@ HTML_UI = r"""<!DOCTYPE html>
           let setRouteBtn = "";
           if (notInSysCarrier) {
             const startSys = notInSysCarrier.curSys || "";
-            const mid500ly = [];
-            const scanStart = lastHubIdx >= 0 ? lastHubIdx + 1 : 0;
-            for (let j = scanStart; j < it.idx; j++) {
-              const midIt = annotated[j];
-              if (midIt && midIt.is500ly && midIt.sLower !== sLower && midIt.sLower !== startSys.toLowerCase()) {
-                if (!mid500ly.includes(midIt.sName)) mid500ly.push(midIt.sName);
-              }
-            }
             const hasBridgeRoute = _carrierHasDashboardRoute(notInSysCarrier.callsign);
-            setRouteBtn = `<button type="button" class="btn btn-sm ${hasBridgeRoute ? "btn-route-set" : "btn-route-hub"}" data-cs="${escAttr(notInSysCarrier.callsign)}" data-cname="${escAttr(notInSysCarrier.name)}" data-dest="${escAttr(sName)}" data-start="${escAttr(startSys)}" data-mid="${escAttr(JSON.stringify(mid500ly))}" onclick="openGalteaBridgeSetRoute(this.dataset.cs, this.dataset.cname, this.dataset.dest, this.dataset.start, this.dataset.mid)" title="${hasBridgeRoute ? `Route is set on Dashboard (click to update)` : `Set route from ${escAttr(startSys || "current system")}${mid500ly.length ? ` via ${escAttr(mid500ly.join(", "))}` : ""} to ${escAttr(sName)}`}">Set Route</button>${hasBridgeRoute ? `<span style="color:#86efac;font-size:11px;font-weight:600;">&#10003; Route Set</span>` : ""}`;
+            setRouteBtn = `<button type="button" class="btn btn-sm ${hasBridgeRoute ? "btn-route-set" : "btn-route-hub"}" data-cs="${escAttr(notInSysCarrier.callsign)}" data-cname="${escAttr(notInSysCarrier.name)}" data-dest="${escAttr(sName)}" data-start="${escAttr(startSys)}" onclick="quickSetRoute(this.dataset.cs, this.dataset.cname, this.dataset.dest, '', this.dataset.start)" title="${hasBridgeRoute ? `Route is set on Dashboard (click to update)` : `Set route from ${escAttr(startSys || "current system")} to ${escAttr(sName)}`}">Set Route</button>${hasBridgeRoute ? `<span style="color:#86efac;font-size:11px;font-weight:600;">&#10003; Route Set</span>` : ""}`;
           }
           const bridgeMarketBadges = userDeployedCarriers.map(uc => {
             const ucs = String(uc.callsign || "").trim().toUpperCase();
@@ -12586,15 +12767,7 @@ HTML_UI = r"""<!DOCTYPE html>
           }).filter(Boolean).join("");
           let routeBtnHtml = "";
           if (!notInSysCarrier && !_isTopHub) {
-            const cardMid500 = [];
-            const scanStart = lastHubIdx >= 0 ? lastHubIdx + 1 : 0;
-            for (let j = scanStart; j < it.idx; j++) {
-              const midIt = annotated[j];
-              if (midIt && midIt.is500ly && midIt.sLower !== sLower) {
-                if (!cardMid500.includes(midIt.sName)) cardMid500.push(midIt.sName);
-              }
-            }
-            routeBtnHtml = `<button type="button" class="btn btn-sm ${enRouteCarriers.length ? "btn-route-set" : "btn-route-hub"}" data-dest="${escAttr(sName)}" data-mid="${escAttr(JSON.stringify(cardMid500))}" onclick="openGalteaBridgePrepositionRoute(this.dataset.dest, this.dataset.mid)" title="Route a carrier to ${escAttr(sName)} without deploying it">Route</button>`;
+            routeBtnHtml = `<button type="button" class="btn btn-sm ${enRouteCarriers.length ? "btn-route-set" : "btn-route-hub"}" data-dest="${escAttr(sName)}" onclick="pickCarrierAndRoute(this.dataset.dest)" title="Route a carrier to ${escAttr(sName)} without deploying it">Route</button>`;
           }
           const hideDeployBtn = Boolean(_isTopHub || userDeployedCarriers.length > 0 || ((it._isNextClaim || it.idx === 0) && isDeployed));
           const deployBtnHtml = hideDeployBtn
@@ -12696,7 +12869,7 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   async function openHubInSystemView(systemName) {
-    const cleanSys = String(systemName || "").trim();
+    const cleanSys = _plainSystemName(systemName);
     if (!cleanSys) return;
     const logBtn = document.querySelector('.tab-btn[onclick*="logistics"]');
     if (logBtn) {
@@ -13476,7 +13649,8 @@ HTML_UI = r"""<!DOCTYPE html>
     }
     if (cmdrsBtn) cmdrsBtn.disabled = !ravenUrl;
     if (reloadBtn) {
-      reloadBtn.style.display = callsign ? "" : "none";
+      // Request Reload posts to Galtean Dispatch, so only that tab offers it.
+      reloadBtn.style.display = (callsign && fleetMode === "dispatch") ? "" : "none";
       reloadBtn.disabled = true;
     }
     _applyHubCommFontSize();
@@ -13581,126 +13755,12 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   let _galteaHubRouteCtx = null;
-  let hubDefaultRoute = [];
-
-  function _updateHubDefaultRouteBtn() {
-    ["btn-dispatch-hub-route", "btn-local-dispatch-hub-route"].forEach(id => {
-      const btn = document.getElementById(id);
-      if (!btn) return;
-      if (Array.isArray(hubDefaultRoute) && hubDefaultRoute.length) {
-        btn.textContent = `Route (${hubDefaultRoute.length})`;
-        btn.title = `Shared Hub Route: ${hubDefaultRoute.join(" -> ")}`;
-      } else {
-        btn.textContent = "Define Route";
-        btn.title = "Define the shared route applied by Set Route buttons";
-      }
-    });
-  }
-
-  async function openGalteaDefaultHubRouteModal() {
-    const ta = document.getElementById("ghub-def-route-lines");
-    if (ta) ta.value = (Array.isArray(hubDefaultRoute) ? hubDefaultRoute : []).join("\n");
-    const st = document.getElementById("ghub-def-route-status");
-    if (st) st.textContent = "";
-    const freqBox = document.getElementById("ghub-def-route-freq-btns");
-    if (freqBox) {
-      let freqList = [];
-      try {
-        if (window.pywebview && window.pywebview.api && window.pywebview.api.get_frequent_route_systems) {
-          freqList = await window.pywebview.api.get_frequent_route_systems();
-        }
-      } catch (e) {}
-      const btns = [];
-      if (Array.isArray(freqList) && freqList.length) {
-        freqList.filter(it => it && it.system).forEach(it => {
-          const lbl = it.nickname ? `${it.nickname}: ${it.system}` : it.system;
-          btns.push(`<button type="button" class="btn btn-sm" data-sys="${escAttr(it.system)}" onclick="appendGalteaDefaultHubRoute(this.getAttribute('data-sys'))">${escAttr(lbl)}</button>`);
-        });
-      }
-      const selHub = (document.getElementById("dispatch-hub-select")?.value || "").trim();
-      if (selHub) {
-        btns.push(`<button type="button" class="btn btn-sm" data-sys="${escAttr(selHub)}" onclick="appendGalteaDefaultHubRoute(this.getAttribute('data-sys'))">+ ${escAttr(selHub)}</button>`);
-      }
-      btns.push(`<button type="button" class="btn btn-sm" onclick="setGalteaReloadField('ghub-def-route-lines','')">Clear</button>`);
-      freqBox.innerHTML = btns.join("");
-    }
-    document.getElementById("galtea-hub-default-route-modal")?.classList.add("open");
-  }
-
-  function appendGalteaDefaultHubRoute(sysName) {
-    const el = document.getElementById("ghub-def-route-lines");
-    const clean = String(sysName || "").trim();
-    if (!el || !clean) return;
-    const cur = (el.value || "").trim();
-    el.value = cur ? `${cur}\n${clean}` : clean;
-  }
-
-  function closeGalteaDefaultHubRouteModal() {
-    document.getElementById("galtea-hub-default-route-modal")?.classList.remove("open");
-  }
-
-  async function saveGalteaDefaultHubRoute() {
-    const ta = document.getElementById("ghub-def-route-lines");
-    const st = document.getElementById("ghub-def-route-status");
-    const btn = document.getElementById("ghub-def-route-save-btn");
-    const lines = (ta?.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    if (btn) btn.disabled = true;
-    if (st) st.textContent = "Saving...";
-    try {
-      if (window.pywebview && window.pywebview.api && window.pywebview.api.set_hub_default_route) {
-        const res = await window.pywebview.api.set_hub_default_route(lines);
-        hubDefaultRoute = Array.isArray(res && res.route) ? res.route : lines;
-      } else {
-        hubDefaultRoute = lines;
-      }
-      _updateHubDefaultRouteBtn();
-      closeGalteaDefaultHubRouteModal();
-      showDispatchBanner(
-        hubDefaultRoute.length
-          ? `Shared Hub Route saved: ${hubDefaultRoute.join(" -> ")}`
-          : "Shared Hub Route cleared (Set Route will prompt per carrier).",
-        false
-      );
-    } catch (e) {
-      if (st) st.textContent = "Failed to save shared hub route.";
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
 
   const _bridgeSysNicknames = {};
   let _bridgeNickFetchInFlight = false;
   const _bridgeActiveBuilds = {};
   const _BRIDGE_ACTIVE_BUILD_TTL_MS = 45000;
   let _bridgeActiveBuildFetchInFlight = false;
-
-  async function saveDispatchLastHub(val) {
-    const cleanVal = String(val || "").trim();
-    if ((galteaConfig.last_hub || "") === cleanVal) return;
-    galteaConfig.last_hub = cleanVal;
-    if (window.pywebview && window.pywebview.api && window.pywebview.api.save_galtea_config) {
-      try {
-        const cfg = await window.pywebview.api.save_galtea_config(null, null, null, null, null, null, null, null, null, cleanVal, null);
-        if (cfg) galteaConfig = cfg;
-      } catch (e) {}
-    }
-    if (typeof renderDispatch === "function") renderDispatch();
-    showAppToast(cleanVal ? `Last Hub set to ${cleanVal}` : "Last Hub cleared.", "ok");
-  }
-
-  async function saveDispatch500ly(val) {
-    const cleanVal = String(val || "").trim();
-    if ((galteaConfig.last_500ly || "") === cleanVal) return;
-    galteaConfig.last_500ly = cleanVal;
-    if (window.pywebview && window.pywebview.api && window.pywebview.api.save_galtea_config) {
-      try {
-        const cfg = await window.pywebview.api.save_galtea_config(null, null, null, null, null, null, null, null, null, null, cleanVal);
-        if (cfg) galteaConfig = cfg;
-      } catch (e) {}
-    }
-    if (typeof renderDispatch === "function") renderDispatch();
-    showAppToast(cleanVal ? `500LY point set to ${cleanVal}` : "500LY point cleared.", "ok");
-  }
 
   async function _fetchBridgeActiveBuildIfNeeded(systemName, force = false) {
     const sName = String(systemName || "").trim();
@@ -13796,633 +13856,98 @@ HTML_UI = r"""<!DOCTYPE html>
     return { carrierId, curSys };
   }
 
-  async function applyOrOpenGalteaHubRoute(callsign, carrierName, hubSystem, destBody = "") {
-    const targetHub = String(hubSystem || "").trim();
-    const defDest = (Array.isArray(hubDefaultRoute) && hubDefaultRoute.length)
-      ? String(hubDefaultRoute[hubDefaultRoute.length - 1] || "").trim()
-      : "";
-    const defMatchesHub = !!(defDest && (!targetHub || defDest.toLowerCase() === targetHub.toLowerCase()));
-    if (!Array.isArray(hubDefaultRoute) || !hubDefaultRoute.length || !defMatchesHub) {
-      await openGalteaHubRouteModal(callsign, carrierName, hubSystem, destBody);
-      if (defDest && targetHub && defDest.toLowerCase() !== targetHub.toLowerCase()) {
-        const st = document.getElementById("ghub-route-status");
-        if (st && !st.textContent) {
-          st.textContent = `Shared Hub Route targets ${defDest}; routing to ${targetHub} instead.`;
-        }
-      }
-      return;
-    }
+  const _routePlanning = new Set();
+
+  function _renderRouteViews() {
+    if (typeof renderCards === "function") renderCards();
+    if (typeof renderDispatch === "function") renderDispatch();
+    if (typeof renderLocalDispatch === "function") renderLocalDispatch();
+  }
+
+  async function quickSetRoute(callsign, carrierName, destSystem, destBody = "", currentSystem = "", useBridge = true) {
     const cs = String(callsign || "").trim().toUpperCase();
+    const label = carrierName || cs;
+    const dest = String(destSystem || "").trim();
     const { carrierId, curSys } = _resolveLocalCarrierRouteTarget(cs);
     if (!carrierId) {
-      showDispatchBanner(`Cannot set route for ${carrierName || cs}: local carrier ID not found in journals.`, true);
+      showDispatchBanner(`Cannot set route for ${label}: local carrier ID not found in journals.`, true);
       return;
     }
-    const hops = [];
-    for (const h of hubDefaultRoute) {
-      const clean = String(h || "").trim();
-      if (clean && (!hops.length || hops[hops.length - 1].toLowerCase() !== clean.toLowerCase())) {
-        hops.push(clean);
-      }
+    const known = v => (v && String(v).trim().toLowerCase() !== "unknown") ? String(v).trim() : "";
+    const start = known(curSys) || known(currentSystem);
+    if (!dest) {
+      openGalteaHubRouteModal(cs, label, "", destBody, start);
+      return;
     }
-    if (hops.length === 1 && curSys && curSys.trim().toLowerCase() !== hops[0].toLowerCase()) {
-      hops.unshift(curSys.trim());
-    }
-    if (!(window.pywebview && window.pywebview.api && window.pywebview.api.set_carrier_route)) return;
+    if (!(window.pywebview && window.pywebview.api && window.pywebview.api.plan_carrier_route)) return;
+    if (_routePlanning.has(carrierId)) return;
+    _routePlanning.add(carrierId);
+    showDispatchBanner(`Plotting route for ${label} to ${dest}...`, false);
     try {
-      carriers = await window.pywebview.api.set_carrier_route([carrierId], hops.join("\n"), String(destBody || "").trim());
-      if (typeof renderCards === "function") renderCards();
-      if (typeof renderDispatch === "function") renderDispatch();
-      if (typeof renderLocalDispatch === "function") renderLocalDispatch();
-      showDispatchBanner(`Route set for ${carrierName || cs}: ${hops.join(" -> ")}${destBody ? ` [Body: ${destBody}]` : ""}`, false);
+      const res = await window.pywebview.api.plan_carrier_route(carrierId, dest, String(destBody || "").trim(), start, useBridge);
+      const hops = (res && res.hops) || [];
+      if (!res || !res.ok) {
+        const why = (res && res.error) || "Could not plot the route.";
+        showDispatchBanner(`Route not set for ${label}: ${why}`, true);
+        await openGalteaHubRouteModal(cs, label, dest, destBody, hops.length > 1 ? hops[0] : start, hops.slice(1, -1));
+        const st = document.getElementById("ghub-route-status");
+        if (st) st.textContent = `${why} Check the stops, then save.`;
+        return;
+      }
+      carriers = res.carriers;
+      _renderRouteViews();
+      showDispatchBanner(`Route set for ${label}: ${hops.join(" -> ")}${destBody ? ` [Body: ${destBody}]` : ""}${res.warning ? ` — ${res.warning}` : ""}`, false, [
+        { label: "Edit", run: () => openGalteaHubRouteModal(cs, label, hops[hops.length - 1], destBody, hops.length > 1 ? hops[0] : "", hops.slice(1, -1)) },
+        { label: "Undo", run: async () => {
+          carriers = await window.pywebview.api.restore_carrier_route(carrierId, res.previous);
+          _renderRouteViews();
+          showDispatchBanner(`Route change undone for ${label}.`, false);
+        } },
+      ]);
     } catch (e) {
-      showDispatchBanner(`Failed to set route for ${carrierName || cs}.`, true);
+      showDispatchBanner(`Failed to set route for ${label}.`, true);
+    } finally {
+      _routePlanning.delete(carrierId);
     }
   }
 
-  window._bridgeCoordsMap = window._bridgeCoordsMap || {};
-  window._bridgeKeptSystems = window._bridgeKeptSystems || [];
-  let _galteaBridgeRouteCtx = null;
-  let _bridgeCalcSeq = 0;
-  let _bridgeCalcInFlight = false;
-
-  function _bridgeDistLy(a, b) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== 3 || b.length !== 3) return null;
-    const dx = Number(a[0]) - Number(b[0]);
-    const dy = Number(a[1]) - Number(b[1]);
-    const dz = Number(a[2]) - Number(b[2]);
-    if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) return null;
-    return Math.hypot(dx, dy, dz);
+  function closeRoutePickModal() {
+    document.getElementById("galtea-route-pick-modal")?.classList.remove("open");
   }
 
-  function _buildBridgeRouteDefaultHops(curSys, midList, destSystem) {
-    const hops = [];
-    for (const h of [curSys, ...(Array.isArray(midList) ? midList : []), destSystem]) {
-      const clean = String(h || "").trim();
-      if (clean && (!hops.length || hops[hops.length - 1].toLowerCase() !== clean.toLowerCase())) {
-        hops.push(clean);
-      }
-    }
-    return hops;
-  }
-
-  function renderBridgeCoordsStatus() {
-    const box = document.getElementById("gbridge-coords-status");
-    if (!box || !_galteaBridgeRouteCtx) return;
-    const map = window._bridgeCoordsMap || {};
-    const curSys = String(_galteaBridgeRouteCtx.curSys || "").trim();
-    const destSys = String(_galteaBridgeRouteCtx.destSystem || "").trim();
-    const hopLines = (document.getElementById("gbridge-route-hops")?.value || "")
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(Boolean);
-
-    const parts = [];
-    const cStart = curSys ? map[curSys.toLowerCase()] : null;
-    const cDest = destSys ? map[destSys.toLowerCase()] : null;
-    if (cStart && cDest) {
-      const dist = _bridgeDistLy(cStart, cDest);
-      if (dist !== null) {
-        const within = dist <= 500.0;
-        const color = within ? "#86efac" : "#fde047";
-        parts.push(
-          `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">` +
-          `<span style="color:${color};font-weight:600;">Direct Distance (${escAttr(curSys)} &rarr; ${escAttr(destSys)}): ${dist.toFixed(2)} LY ${within ? "(&le; 500 LY)" : "(&gt; 500 LY)"}</span>` +
-          (!within ? `<button type="button" class="btn btn-sm btn-nexus-build" onclick="autoPlotBridge500LyRoute()">Plot &le; 500 LY Hops</button>` : "") +
-          `</div>`
-        );
-      }
-    } else {
-      parts.push(`<div style="color:var(--fg-muted);">Direct distance unavailable until both start and destination coordinates are cached.</div>`);
-    }
-
-    if (hopLines.length >= 2) {
-      const longHops = [];
-      for (let i = 0; i < hopLines.length - 1; i++) {
-        const a = map[hopLines[i].toLowerCase()];
-        const b = map[hopLines[i + 1].toLowerCase()];
-        if (a && b) {
-          const d = _bridgeDistLy(a, b);
-          if (d !== null && d > 500.0) {
-            longHops.push(`${hopLines[i]} -> ${hopLines[i + 1]} (${d.toFixed(1)} LY)`);
-          }
-        }
-      }
-      if (longHops.length) {
-        parts.push(`<div style="color:#fde047;margin-top:4px;">Hop(s) over 500 LY: ${longHops.map(h => escAttr(h)).join("; ")}</div>`);
-      }
-    }
-
-    const checkList = [];
-    const seenCheck = new Set();
-    for (const s of [curSys, destSys, ...hopLines]) {
-      const clean = String(s || "").trim();
-      const sl = clean.toLowerCase();
-      if (clean && !seenCheck.has(sl)) {
-        seenCheck.add(sl);
-        checkList.push(clean);
-      }
-    }
-    const missing = checkList.filter(s => !map[s.toLowerCase()]);
-    if (missing.length) {
-      const missBtns = missing.map(s =>
-        `<span style="display:inline-flex;align-items:center;gap:4px;margin:2px 6px 2px 0;padding:2px 6px;border:1px solid rgba(253,224,71,0.35);border-radius:4px;background:rgba(253,224,71,0.08);">` +
-        `<span>${escAttr(s)}</span>` +
-        `<button type="button" class="btn btn-sm" style="padding:0 5px;font-size:11px;" data-copy="${escAttr(s)}" onclick="copyText(this.dataset.copy, this)">Copy</button>` +
-        `</span>`
-      ).join("");
-      parts.push(
-        `<div style="color:#fde047;margin-top:6px;">` +
-        `Missing cached coordinates for: ${missBtns}<br/>` +
-        `<span style="color:var(--fg-muted);">Plot an in-game route to the missing system(s) to update <code>NavRoute.json</code>, then click <b>Re-check NavRoute.json</b>.</span>` +
-        `</div>`
-      );
-    } else if (checkList.length) {
-      parts.push(`<div style="color:#86efac;margin-top:4px;">All ${checkList.length} route system(s) have cached coordinates.</div>`);
-    }
-
-    box.innerHTML = parts.join("");
-  }
-
-  async function openGalteaRouteToHubModal(callsign, carrierName, currentSystem = "") {
-    const lastHub = String((galteaConfig && galteaConfig.last_hub) || "").trim();
-    if (!lastHub) {
-      showAppToast("Please set Last Hub on the Bridge Route pane first.", "warn");
-      return;
-    }
-    const cleanCur = (currentSystem && String(currentSystem).trim().toLowerCase() !== "unknown")
-      ? String(currentSystem).trim()
-      : "";
-    const rawMid = Array.isArray(window._bridgeRouteToHub500ly) && window._bridgeRouteToHub500ly.length
-      ? window._bridgeRouteToHub500ly
-      : (galteaConfig && galteaConfig.last_500ly ? [String(galteaConfig.last_500ly).trim()] : []);
-    const mid500 = rawMid.filter(s => s && s.toLowerCase() !== cleanCur.toLowerCase() && s.toLowerCase() !== lastHub.toLowerCase());
-    await openGalteaBridgeSetRoute(
-      callsign,
-      carrierName,
-      lastHub,
-      cleanCur,
-      JSON.stringify(mid500),
-      "Set Carrier Route to Hub",
-      "Target Hub System"
-    );
-  }
-
-  async function openGalteaBridgePrepositionRoute(destSystem, midJson = "[]") {
-    const localAll = _getAllLocalDispatchCarriers();
-    const merged = _getMergedDispatchCarriers();
-    const seenCs = new Set();
+  function pickCarrierAndRoute(destSystem) {
+    const dest = String(destSystem || "").trim();
+    const disabled = _loadDispatchDisabledCarriers();
+    const seen = new Set();
     const opts = [];
-    for (const m of merged) {
-      if (!m || !m.local || !m.callsign || seenCs.has(m.callsign)) continue;
-      seenCs.add(m.callsign);
-      const cur = (m.local.system && m.local.system !== "Unknown") ? m.local.system : "";
-      opts.push({ cs: m.callsign, name: m.name || m.callsign, curSys: cur });
-    }
-    for (const lc of localAll) {
-      const cs = (extractCallsignJs(lc.name) || String(lc.callsign || lc.carrier_id || "")).toUpperCase();
-      if (!cs || seenCs.has(cs)) continue;
-      seenCs.add(cs);
-      const cur = (lc.system && lc.system !== "Unknown") ? lc.system : "";
-      opts.push({ cs, name: lc.name || cs, curSys: cur });
-    }
+    const add = (cs, name, sys) => {
+      if (!cs || seen.has(cs) || disabled[cs] || String(sys || "").toLowerCase() === dest.toLowerCase()) return;
+      seen.add(cs);
+      opts.push({ cs, name: name || cs, sys: (sys && sys !== "Unknown") ? sys : "" });
+    };
+    _getMergedDispatchCarriers().forEach(m => { if (m && m.local) add(m.callsign, m.name, m.local.system); });
+    _getAllLocalDispatchCarriers().forEach(c => add((extractCallsignJs(c.name) || String(c.callsign || c.carrier_id || "")).toUpperCase(), c.name, c.system));
     if (!opts.length) {
-      showAppToast("No local carriers found in journals.", "warn");
+      showAppToast("No available carrier to route there.", "warn");
       return;
     }
-    const selWrap = document.getElementById("gbridge-route-carrier-select-wrap");
-    const sel = document.getElementById("gbridge-route-carrier-select");
-    if (sel) {
-      sel.innerHTML = opts.map(o => `<option value="${escAttr(o.cs)}" data-cname="${escAttr(o.name)}" data-sys="${escAttr(o.curSys)}">${escAttr(o.name)}${o.curSys ? ` (${escAttr(o.curSys)})` : ""}</option>`).join("");
-      if (typeof syncThemedSelects === "function") syncThemedSelects();
-    }
-    const first = opts[0];
-    await openGalteaBridgeSetRoute(
-      first.cs,
-      first.name,
-      destSystem,
-      first.curSys,
-      midJson,
-      "Route Carrier to Bridge (No Deploy)",
-      "Target Bridge System",
-      true
-    );
-    if (selWrap) selWrap.style.display = "flex";
-  }
-
-  async function onGalteaBridgeCarrierSelectChange() {
-    const sel = document.getElementById("gbridge-route-carrier-select");
-    const opt = sel && sel.selectedOptions ? sel.selectedOptions[0] : null;
-    if (!opt || !_galteaBridgeRouteCtx) return;
-    const cs = String(sel.value || "").trim().toUpperCase();
-    const cname = opt.getAttribute("data-cname") || cs;
-    const curSys = opt.getAttribute("data-sys") || "";
-    const midList = Array.isArray(_galteaBridgeRouteCtx.midList) ? _galteaBridgeRouteCtx.midList : [];
-    await openGalteaBridgeSetRoute(
-      cs,
-      cname,
-      _galteaBridgeRouteCtx.destSystem || "",
-      curSys,
-      JSON.stringify(midList),
-      "Route Carrier to Bridge (No Deploy)",
-      "Target Bridge System",
-      true
-    );
-  }
-
-  async function openGalteaBridgeSetRoute(callsign, carrierName, destSystem, currentSystem = "", midJson = "[]", modalTitle = "Set Carrier Route to Bridge", destLabelPrefix = "Target Bridge System", keepCarrierSelect = false) {
-    const selWrap = document.getElementById("gbridge-route-carrier-select-wrap");
-    if (selWrap && !keepCarrierSelect) selWrap.style.display = "none";
-    let midList = [];
-    try {
-      const parsed = JSON.parse(midJson || "[]");
-      if (Array.isArray(parsed)) midList = parsed.map(x => String(x || "").trim()).filter(Boolean);
-    } catch (e) {}
-    const cs = String(callsign || "").trim().toUpperCase();
-    const { carrierId, curSys } = _resolveLocalCarrierRouteTarget(cs);
-    const effectiveStart = String(currentSystem || curSys || "").trim();
-    const destClean = String(destSystem || "").trim();
-    const defaultHops = _buildBridgeRouteDefaultHops(effectiveStart, midList, destClean);
-
-    _galteaBridgeRouteCtx = {
-      callsign: cs,
-      carrierName: carrierName || cs,
-      carrierId,
-      curSys: effectiveStart,
-      destSystem: destClean,
-      midList,
-      defaultHops,
-    };
-
-    const titleEl = document.getElementById("gbridge-route-modal-title");
-    if (titleEl) titleEl.textContent = modalTitle || "Set Carrier Route to Bridge";
-    const carrierEl = document.getElementById("gbridge-route-carrier");
-    if (carrierEl) carrierEl.textContent = `${carrierName || cs} (${cs})${effectiveStart ? ` — Current System: ${effectiveStart}` : ""}`;
-    const destEl = document.getElementById("gbridge-route-dest-label");
-    if (destEl) destEl.textContent = `${destLabelPrefix || "Target Bridge System"}: ${destClean || "—"}`;
-    const hopsEl = document.getElementById("gbridge-route-hops");
-    if (hopsEl) hopsEl.value = defaultHops.join("\n");
-    const statusEl = document.getElementById("gbridge-route-status");
-    if (statusEl) {
-      statusEl.style.color = carrierId ? "var(--fg-muted)" : "#fde047";
-      statusEl.textContent = carrierId ? "" : "Warning: Local carrier ID not found in journals; route may not save.";
-    }
-    const calcStatusEl = document.getElementById("gbridge-calc-status");
-    if (calcStatusEl) {
-      calcStatusEl.textContent = "";
-      calcStatusEl.style.color = "var(--fg-muted)";
-    }
-
-    const startInput = document.getElementById("gbridge-calc-start");
-    const destInput = document.getElementById("gbridge-calc-dest");
-    const cargoInput = document.getElementById("gbridge-calc-cargo");
-    const fuelInput = document.getElementById("gbridge-calc-fuel");
-    const storedInput = document.getElementById("gbridge-calc-stored");
-    if (startInput) startInput.value = effectiveStart;
-    if (destInput) destInput.value = destClean;
-
-    let fuelVal = null;
-    let cargoVal = null;
-    const localC = Array.isArray(carriers)
-      ? carriers.find(c => String(c.carrier_id || "") === String(carrierId || ""))
-      : null;
-    if (localC) {
-      if (localC.tritium_depot !== null && localC.tritium_depot !== undefined && !Number.isNaN(Number(localC.tritium_depot))) {
-        fuelVal = Number(localC.tritium_depot);
-      }
-      if (localC.cargo_info && typeof localC.cargo_info === "object") {
-        const used = Number(localC.cargo_info.used ?? localC.cargo_info.total ?? 0);
-        if (Number.isFinite(used) && used >= 0) cargoVal = used;
-      } else if (localC.cargo_info !== null && localC.cargo_info !== undefined && Number.isFinite(Number(localC.cargo_info))) {
-        cargoVal = Number(localC.cargo_info);
-      }
-    }
-    if ((fuelVal === null || cargoVal === null) && window.pywebview && window.pywebview.api && window.pywebview.api.get_config) {
-      try {
-        const cfg = await window.pywebview.api.get_config();
-        if (fuelVal === null && carrierId && cfg && cfg.carrier_tritium_depot && cfg.carrier_tritium_depot[carrierId] !== undefined) {
-          const f = Number(cfg.carrier_tritium_depot[carrierId]);
-          if (Number.isFinite(f)) fuelVal = f;
-        }
-        if (cargoVal === null && carrierId && cfg && cfg.carrier_cargo && cfg.carrier_cargo[carrierId] !== undefined) {
-          const cObj = cfg.carrier_cargo[carrierId];
-          const u = (cObj && typeof cObj === "object") ? Number(cObj.used ?? cObj.total ?? 0) : Number(cObj);
-          if (Number.isFinite(u) && u >= 0) cargoVal = u;
-        }
-      } catch (e) {}
-    }
-    if (fuelInput) fuelInput.value = fuelVal !== null ? fuelVal : 1000;
-    if (cargoInput) cargoInput.value = cargoVal !== null ? cargoVal : 0;
-    if (storedInput) storedInput.value = 0;
-
-    document.getElementById("galtea-bridge-route-modal")?.classList.add("open");
-    renderBridgeCoordsStatus();
-
-    const freqBox = document.getElementById("gbridge-route-freq-btns");
-    let freqSystems = [];
-    if (freqBox) {
-      let freqList = [];
-      try {
-        if (window.pywebview && window.pywebview.api && window.pywebview.api.get_frequent_route_systems) {
-          freqList = await window.pywebview.api.get_frequent_route_systems();
-        }
-      } catch (e) {}
-      if (Array.isArray(freqList) && freqList.length) {
-        freqSystems = freqList.filter(it => it && it.system).map(it => String(it.system).trim()).filter(Boolean);
-        freqBox.innerHTML = freqList
-          .filter(it => it && it.system)
-          .map(it => {
-            const lbl = it.nickname ? `${it.nickname}: ${it.system}` : it.system;
-            return `<button type="button" class="btn btn-sm" data-sys="${escAttr(it.system)}" onclick="insertGalteaBridgeFreqSystem(this.getAttribute('data-sys'))" title="Insert ${escAttr(it.system)} into route">${escAttr(lbl)}</button>`;
-          })
-          .join("");
-      } else {
-        freqBox.innerHTML = `<span class="card-sub">No Frequent Route Systems saved yet.</span>`;
-      }
-    }
-
-    if (window.pywebview && window.pywebview.api && window.pywebview.api.sync_bridge_coords) {
-      try {
-        const extra = [effectiveStart, destClean, ...midList, ...freqSystems].filter(Boolean);
-        const res = await window.pywebview.api.sync_bridge_coords(window._bridgeKeptSystems || [], extra);
-        if (res && res.ok && res.coords && typeof res.coords === "object") {
-          window._bridgeCoordsMap = res.coords;
-          renderBridgeCoordsStatus();
-        }
-      } catch (e) {}
-    }
-  }
-
-  function insertGalteaBridgeFreqSystem(sysName) {
-    const clean = String(sysName || "").trim();
-    const hopsEl = document.getElementById("gbridge-route-hops");
-    if (!clean || !hopsEl) return;
-    const lines = (hopsEl.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    const destClean = String((_galteaBridgeRouteCtx && _galteaBridgeRouteCtx.destSystem) || "").trim();
-    if (lines.length >= 2 && destClean && lines[lines.length - 1].toLowerCase() === destClean.toLowerCase()) {
-      const prev = lines[lines.length - 2];
-      if (!prev || prev.toLowerCase() !== clean.toLowerCase()) {
-        lines.splice(lines.length - 1, 0, clean);
-      }
-    } else if (!lines.length || lines[lines.length - 1].toLowerCase() !== clean.toLowerCase()) {
-      lines.push(clean);
-    }
-    hopsEl.value = lines.join("\n");
-    renderBridgeCoordsStatus();
-  }
-
-  function closeGalteaBridgeRouteModal() {
-    if (_bridgeCalcInFlight) cancelBridgeAnankeRoute();
-    document.getElementById("galtea-bridge-route-modal")?.classList.remove("open");
-  }
-
-  function resetBridgeRouteDefaultHops() {
-    if (!_galteaBridgeRouteCtx) return;
-    const hopsEl = document.getElementById("gbridge-route-hops");
-    if (hopsEl) hopsEl.value = (_galteaBridgeRouteCtx.defaultHops || []).join("\n");
-    renderBridgeCoordsStatus();
-  }
-
-  async function recheckBridgeRouteCoords() {
-    if (!(window.pywebview && window.pywebview.api && window.pywebview.api.sync_bridge_coords)) return;
-    const hopLines = (document.getElementById("gbridge-route-hops")?.value || "")
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(Boolean);
-    const extra = [
-      _galteaBridgeRouteCtx ? _galteaBridgeRouteCtx.curSys : "",
-      _galteaBridgeRouteCtx ? _galteaBridgeRouteCtx.destSystem : "",
-      ...(_galteaBridgeRouteCtx && _galteaBridgeRouteCtx.midList ? _galteaBridgeRouteCtx.midList : []),
-      ...hopLines,
-    ].filter(Boolean);
-    const st = document.getElementById("gbridge-route-status");
-    try {
-      const res = await window.pywebview.api.sync_bridge_coords(window._bridgeKeptSystems || [], extra);
-      if (res && res.ok && res.coords && typeof res.coords === "object") {
-        window._bridgeCoordsMap = res.coords;
-        renderBridgeCoordsStatus();
-        if (st) {
-          st.style.color = "#86efac";
-          st.textContent = "Re-checked NavRoute.json and journal coordinates.";
-        }
-      }
-    } catch (e) {
-      if (st) {
-        st.style.color = "#fca5a5";
-        st.textContent = "Failed to re-check NavRoute.json.";
-      }
-    }
-  }
-
-  function autoPlotBridge500LyRoute() {
-    if (!_galteaBridgeRouteCtx) return;
-    const st = document.getElementById("gbridge-route-status");
-    const map = window._bridgeCoordsMap || {};
-    const startName = String(_galteaBridgeRouteCtx.curSys || "").trim();
-    const destName = String(_galteaBridgeRouteCtx.destSystem || "").trim();
-    const startLower = startName.toLowerCase();
-    const destLower = destName.toLowerCase();
-    if (!startLower || !destLower || !map[startLower] || !map[destLower]) {
-      if (st) {
-        st.style.color = "#fde047";
-        st.textContent = "Cannot auto-plot <= 500 LY hops: missing start or destination coordinates.";
-      }
+    if (opts.length === 1) {
+      quickSetRoute(opts[0].cs, opts[0].name, dest, "", opts[0].sys);
       return;
     }
-
-    const displayByLower = new Map();
-    const registerName = n => {
-      const clean = String(n || "").trim();
-      if (clean && !displayByLower.has(clean.toLowerCase())) displayByLower.set(clean.toLowerCase(), clean);
-    };
-    registerName(startName);
-    registerName(destName);
-    (_galteaBridgeRouteCtx.midList || []).forEach(registerName);
-    (window._bridgeKeptSystems || []).forEach(registerName);
-    (document.getElementById("gbridge-route-hops")?.value || "").split(/\r?\n/).forEach(registerName);
-
-    const nodes = Object.keys(map).filter(k => Array.isArray(map[k]) && map[k].length === 3);
-    const queue = [startLower];
-    const parent = new Map([[startLower, null]]);
-    let found = false;
-    while (queue.length) {
-      const cur = queue.shift();
-      if (cur === destLower) {
-        found = true;
-        break;
-      }
-      const cPos = map[cur];
-      for (const nxt of nodes) {
-        if (parent.has(nxt)) continue;
-        const d = _bridgeDistLy(cPos, map[nxt]);
-        if (d !== null && d <= 500.0) {
-          parent.set(nxt, cur);
-          queue.push(nxt);
-        }
-      }
-    }
-
-    if (!found) {
-      if (st) {
-        st.style.color = "#fde047";
-        st.textContent = "No <= 500 LY path found among cached systems. Plot intermediate systems in-game (NavRoute.json) or use Ananke.";
-      }
-      return;
-    }
-
-    const path = [];
-    let cur = destLower;
-    while (cur !== null) {
-      path.unshift(displayByLower.get(cur) || cur);
-      cur = parent.get(cur) ?? null;
-    }
-    const hopsEl = document.getElementById("gbridge-route-hops");
-    if (hopsEl) hopsEl.value = path.join("\n");
-    if (st) {
-      st.style.color = "#86efac";
-      st.textContent = `Plotted ${path.length - 1} hop(s) <= 500 LY using cached coordinates.`;
-    }
-    renderBridgeCoordsStatus();
-  }
-
-  async function cancelBridgeAnankeRoute() {
-    if (!_bridgeCalcInFlight) return;
-    _bridgeCalcSeq++;
-    _bridgeCalcInFlight = false;
-    const btn = document.getElementById("gbridge-calc-btn");
-    const cancelBtn = document.getElementById("gbridge-calc-cancel-btn");
-    const statusEl = document.getElementById("gbridge-calc-status");
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "Plot via Ananke";
-    }
-    if (cancelBtn) cancelBtn.disabled = true;
-    if (statusEl) {
-      statusEl.style.color = "#fde047";
-      statusEl.textContent = "Route calculation cancelled.";
-    }
-    if (window.pywebview && window.pywebview.api && window.pywebview.api.cancel_galtea_route) {
-      try {
-        await window.pywebview.api.cancel_galtea_route();
-      } catch (e) {}
-    }
-  }
-
-  async function calculateBridgeAnankeRoute() {
-    const startSys = (document.getElementById("gbridge-calc-start")?.value || "").trim();
-    const destSys = (document.getElementById("gbridge-calc-dest")?.value || "").trim();
-    const cargo = Number(document.getElementById("gbridge-calc-cargo")?.value || 0);
-    const fuel = Number(document.getElementById("gbridge-calc-fuel")?.value || 1000);
-    const stored = Number(document.getElementById("gbridge-calc-stored")?.value || 0);
-    const isSquadron = (document.getElementById("gbridge-calc-type")?.value === "squadron");
-    const engine = document.getElementById("gbridge-calc-astar")?.checked ? "astar" : "greedy";
-    const statusEl = document.getElementById("gbridge-calc-status");
-    const btn = document.getElementById("gbridge-calc-btn");
-    const cancelBtn = document.getElementById("gbridge-calc-cancel-btn");
-
-    if (!startSys || !destSys) {
-      if (statusEl) {
-        statusEl.style.color = "#fca5a5";
-        statusEl.textContent = "Please enter both a start system and a destination.";
-      }
-      return;
-    }
-    if (!(window.pywebview && window.pywebview.api && window.pywebview.api.calculate_galtea_route)) return;
-
-    const mySeq = ++_bridgeCalcSeq;
-    _bridgeCalcInFlight = true;
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = "Plotting...";
-    }
-    if (cancelBtn) cancelBtn.disabled = false;
-    if (statusEl) {
-      statusEl.style.color = "var(--fg-muted)";
-      statusEl.textContent = "Calculating route via ananke.projectgaltea.org...";
-    }
-    try {
-      const res = await window.pywebview.api.calculate_galtea_route(startSys, destSys, cargo, fuel, stored, isSquadron, engine);
-      if (mySeq !== _bridgeCalcSeq || (res && res.cancelled)) return;
-      if (res && Array.isArray(res.systems) && res.systems.length) {
-        const hopsEl = document.getElementById("gbridge-route-hops");
-        if (hopsEl) hopsEl.value = res.systems.join("\n");
-        renderBridgeCoordsStatus();
-        const warnText = res.insufficient_fuel ? " (Insufficient fuel)" : "";
-        const optText = res.optimised ? " (A* optimised)" : "";
-        if (statusEl) {
-          statusEl.style.color = res.insufficient_fuel ? "#fde047" : "#86efac";
-          statusEl.textContent = `Plotted ${res.total_jumps} jump(s) | ${Number(res.total_distance_ly || 0).toFixed(2)} ly | ${Math.round(Number(res.total_fuel_used || 0))} t Tritium${optText}${warnText}`;
-        }
-      } else if (statusEl) {
-        statusEl.style.color = "#fca5a5";
-        statusEl.textContent = (res && res.error) ? res.error : "Could not calculate route via Ananke.";
-      }
-    } catch (err) {
-      if (mySeq !== _bridgeCalcSeq) return;
-      if (statusEl) {
-        statusEl.style.color = "#fca5a5";
-        statusEl.textContent = `Ananke route error: ${err && err.message ? err.message : err}`;
-      }
-    } finally {
-      if (mySeq === _bridgeCalcSeq) {
-        _bridgeCalcInFlight = false;
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = "Plot via Ananke";
-        }
-        if (cancelBtn) cancelBtn.disabled = true;
-      }
-    }
-  }
-
-  async function submitGalteaBridgeRoute() {
-    if (!_galteaBridgeRouteCtx || !(window.pywebview && window.pywebview.api && window.pywebview.api.set_carrier_route)) return;
-    const st = document.getElementById("gbridge-route-status");
-    const btn = document.getElementById("gbridge-route-submit-btn");
-    const rawLines = (document.getElementById("gbridge-route-hops")?.value || "")
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(Boolean);
-    const hops = [];
-    for (const h of rawLines) {
-      if (!hops.length || hops[hops.length - 1].toLowerCase() !== h.toLowerCase()) {
-        hops.push(h);
-      }
-    }
-    if (!_galteaBridgeRouteCtx.carrierId) {
-      if (st) {
-        st.style.color = "#fca5a5";
-        st.textContent = "Cannot set route: local carrier ID not found.";
-      }
-      return;
-    }
-    if (!hops.length) {
-      if (st) {
-        st.style.color = "#fca5a5";
-        st.textContent = "Enter at least one system.";
-      }
-      return;
-    }
-    if (btn) btn.disabled = true;
-    if (st) {
-      st.style.color = "var(--fg-muted)";
-      st.textContent = "Saving route...";
-    }
-    try {
-      carriers = await window.pywebview.api.set_carrier_route([_galteaBridgeRouteCtx.carrierId], hops.join("\n"));
-      if (typeof renderCards === "function") renderCards();
-      if (typeof renderDispatch === "function") renderDispatch();
-      if (typeof renderLocalDispatch === "function") renderLocalDispatch();
-      closeGalteaBridgeRouteModal();
-      showDispatchBanner(`Route set for ${_galteaBridgeRouteCtx.carrierName}: ${hops.join(" -> ")}`, false);
-    } catch (e) {
-      if (st) {
-        st.style.color = "#fca5a5";
-        st.textContent = "Failed to save route.";
-      }
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+    const title = document.getElementById("groute-pick-title");
+    if (title) title.textContent = `Route which carrier to ${dest}?`;
+    const list = document.getElementById("groute-pick-list");
+    list.innerHTML = "";
+    opts.forEach(o => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn";
+      b.textContent = o.sys ? `${o.name} (${o.sys})` : o.name;
+      b.onclick = () => { closeRoutePickModal(); quickSetRoute(o.cs, o.name, dest, "", o.sys); };
+      list.appendChild(b);
+    });
+    document.getElementById("galtea-route-pick-modal")?.classList.add("open");
   }
 
   async function openGalteaHubRouteModal(callsign, carrierName, hubSystem, destBody = "", startOverride = "", midSystems = []) {
@@ -14866,6 +14391,10 @@ HTML_UI = r"""<!DOCTYPE html>
   }, 1000);
 
   setInterval(() => {
+    if (activeTab === "carriers" && fleetMode === "finance") refreshFleetFinance();
+  }, 3000);
+
+  setInterval(() => {
     if (activeTab === "carriers") refreshCarriers();
     if (activeTab === "logistics" && logisticsMode === "nexus") refreshColoniseStatus();
     else if ((activeTab === "logistics" && logisticsMode === "system_view") || colonizeNextTarget) refreshSystemColoniseStatus();
@@ -14906,6 +14435,36 @@ HTML_UI = r"""<!DOCTYPE html>
 
   let _appDialogResolve = null;
   let _appDialogMode = "confirm";
+
+  let _journalWarningText = "";
+  let _journalWarningDismissed = "";
+
+  async function checkGameJournals() {
+    if (!window.pywebview?.api?.get_game_journal_warnings) return;
+    const warnings = await window.pywebview.api.get_game_journal_warnings();
+    _journalWarningText = (warnings || []).map(w =>
+      `${w.missing} of ${w.games} games running under Windows account "${w.account}" ${w.missing === 1 ? "is" : "are"} not writing a journal.`
+      + (w.recorded.length ? ` Recording: ${w.recorded.join(", ")}.` : "")).join(" ");
+    if (_journalWarningText) {
+      _journalWarningText += " Close the unrecorded game and start it again on its own.";
+    } else {
+      _journalWarningDismissed = "";
+    }
+    const box = document.getElementById("journal-warning");
+    if (!box) return;
+    document.getElementById("journal-warning-text").textContent = _journalWarningText;
+    box.style.display = (_journalWarningText && _journalWarningText !== _journalWarningDismissed) ? "flex" : "none";
+  }
+
+  function dismissJournalWarning() {
+    _journalWarningDismissed = _journalWarningText;
+    document.getElementById("journal-warning").style.display = "none";
+  }
+
+  window.addEventListener("pywebviewready", () => {
+    setTimeout(checkGameJournals, 5000);
+    setInterval(checkGameJournals, 30000);
+  });
 
   function showAppToast(message, level = "info", durationMs = 4000) {
     const container = document.getElementById("edl-toast-container");
@@ -15104,7 +14663,6 @@ HTML_UI = r"""<!DOCTYPE html>
             }
           }
           _initHubCommModalResizeObserver();
-          hubDefaultRoute = Array.isArray(cfg.hub_default_route) ? cfg.hub_default_route : [];
           if (cfg.dispatch_collapsed && typeof cfg.dispatch_collapsed === "object") {
             _dispatchCollapsedState = { ...cfg.dispatch_collapsed };
           }
@@ -15130,7 +14688,7 @@ HTML_UI = r"""<!DOCTYPE html>
             }
             _localClosedReloads = nextClosed;
           }
-          _updateHubDefaultRouteBtn();
+          if (cfg.local_carrier_status) _localCarrierStatus = { ...cfg.local_carrier_status };
           if (cfg.tritium_config) {
             tritiumConfig = { ...DEFAULT_TRITIUM_CONFIG, ...cfg.tritium_config };
           }
@@ -15247,11 +14805,9 @@ HTML_UI = r"""<!DOCTYPE html>
         if (res && res.ok) {
           groupOpRoster = Array.isArray(res.roster) ? res.roster : [];
           const cfg = res.config || {};
-          const urlEl = document.getElementById("gop-web-app-url");
           const codeEl = document.getElementById("gop-op-code");
           const discEl = document.getElementById("gop-discord-name");
           const autoEl = document.getElementById("gop-auto-claim-next");
-          if (urlEl && !urlEl.value && cfg.web_app_url) urlEl.value = cfg.web_app_url;
           if (codeEl && !codeEl.value && cfg.op_code) codeEl.value = cfg.op_code;
           if (discEl && !discEl.value && (cfg.discord_name || res.default_discord)) {
             discEl.value = cfg.discord_name || res.default_discord;
@@ -15446,15 +15002,9 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   async function connectGroupOp() {
-    const GOP_DEFAULT_URL = "https://gdr.projectgaltea.org/api/group-op";
-    let url = (document.getElementById("gop-web-app-url")?.value || "").trim();
     const code = (document.getElementById("gop-op-code")?.value || "").trim();
     const disc = (document.getElementById("gop-discord-name")?.value || "").trim();
     const roster = _collectGroupOpRosterFromUI();
-    if (!url) {
-      url = GOP_DEFAULT_URL;
-      console.debug("[GroupOp] no server URL entered; using default", GOP_DEFAULT_URL);
-    }
     if (!code || !disc) {
       showAppToast("Enter an Op Join Code (or Admin Code) and your Discord Name.", "warn");
       return;
@@ -15465,7 +15015,7 @@ HTML_UI = r"""<!DOCTYPE html>
       const res = await withLoadingOverlay(
         "Connecting & Syncing Roster...",
         `Registering ${roster.filter(r => r.active).length} commander(s) with Group Op coordinator...`,
-        () => window.pywebview.api.group_op_connect(url, code, disc, roster, "ALL")
+        () => window.pywebview.api.group_op_connect("", code, disc, roster, "ALL")
       );
       if (res && res.state) groupOpState = res.state;
       renderGroupOp();
@@ -15802,7 +15352,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const stock = [];
     (Array.isArray(ad.carriers) ? ad.carriers : []).forEach(c => {
       const cs = String(c.callsign || "").toUpperCase();
-      const lines = Object.entries(base[cs] || {}).map(([k, q]) => ({ commodity: k, qty: Math.max(0, Math.min(50000, Math.floor(Number(q) || 0))) })).filter(s => s.qty > 0);
+      const lines = Object.entries(base[cs] || {}).map(([k, q]) => ({ commodity: k, qty: Math.max(0, Math.min(60000, Math.floor(Number(q) || 0))) })).filter(s => s.qty > 0);
       if (lines.length) stock.push({ callsign: cs, stock: lines });
     });
     const note = stock.length
@@ -15850,7 +15400,7 @@ HTML_UI = r"""<!DOCTYPE html>
   }
   // ---- Raven Colonial import (preview is local; nothing changes until "Apply to op") ----
   let _gopRcPreview = null;
-  const GOP_STOCK_MAX = 50000;
+  const GOP_STOCK_MAX = 60000;
   let _gopRcMode = "real";            // "real" (create/update carriers) | "map" (legacy mapping)
   let _gopRcSel = {};                 // per RC carrier index: { use: bool, tier: "PRIMARY"|"BACKUP" }
   let _gopRcOpt = { targets: true, deact: false };
@@ -15877,7 +15427,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const tg = pv.targets.map(t => `${escAttr(t.commodity)}: ${Number(t.required).toLocaleString()}`).join(" · ") || "None.";
     const rows = pv.carriers.map((c, i) => {
       const s = Object.assign({ use: true, tier: "PRIMARY" }, _gopRcSel[i] || {});
-      const cg = c.cargo.length ? c.cargo.map(x => `${escAttr(x.commodity)} ${Number(x.qty).toLocaleString()}${x.qty > GOP_STOCK_MAX ? " (clamps to 50,000)" : ""}`).join(", ") : `<em>${escAttr(c.note || "No onboard cargo.")}</em>`;
+      const cg = c.cargo.length ? c.cargo.map(x => `${escAttr(x.commodity)} ${Number(x.qty).toLocaleString()}${x.qty > GOP_STOCK_MAX ? " (clamps to 60,000)" : ""}`).join(", ") : `<em>${escAttr(c.note || "No onboard cargo.")}</em>`;
       const isNew = !known.has(String(c.callsign).toUpperCase());
       return `<tr data-i="${i}"><td><input type="checkbox" class="gop-rc-use" ${s.use ? "checked" : ""} onchange="gopRcSel(${i},'use',this.checked)" /></td>
         <td>${escAttr(c.callsign)} <span class="card-sub">${isNew ? "(new)" : "(existing)"}</span></td><td>${escAttr(c.name)}</td><td style="font-size:11px;">${cg}</td>
@@ -15901,7 +15451,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const opts = `<option value="">(skip)</option>` + ops.map(c => `<option value="${escAttr(c.callsign)}">${escAttr(c.callsign)}${c.name ? " - " + escAttr(c.name) : ""}</option>`).join("");
     const tg = pv.targets.map(t => `${escAttr(t.commodity)}: ${Number(t.required).toLocaleString()}`).join(" · ") || "None.";
     const carRows = pv.carriers.map((c, i) => {
-      const cg = c.cargo.length ? c.cargo.map(x => `${escAttr(x.commodity)} ${Number(x.qty).toLocaleString()}${x.qty > GOP_STOCK_MAX ? " (clamps to 50,000)" : ""}`).join(", ") : `<em>${escAttr(c.note || "No onboard cargo.")}</em>`;
+      const cg = c.cargo.length ? c.cargo.map(x => `${escAttr(x.commodity)} ${Number(x.qty).toLocaleString()}${x.qty > GOP_STOCK_MAX ? " (clamps to 60,000)" : ""}`).join(", ") : `<em>${escAttr(c.note || "No onboard cargo.")}</em>`;
       const match = ops.find(o => String(o.callsign).toUpperCase() === String(c.callsign).toUpperCase());
       return `<tr data-i="${i}"><td>${escAttr(c.callsign)}</td><td>${escAttr(c.name)}</td><td style="font-size:11px;">${cg}</td>
         <td><select class="rc-input gop-rc-map">${match ? opts.replace(`value="${escAttr(match.callsign)}"`, `value="${escAttr(match.callsign)}" selected`) : opts}</select></td></tr>`;
@@ -15911,7 +15461,7 @@ HTML_UI = r"""<!DOCTYPE html>
       <div class="card-sub" style="margin:2px 0 6px 18px;">${tg}</div>
       <table class="rc-table" style="width:100%;font-size:12px;"><thead><tr><th>RC carrier</th><th>Name</th><th>Onboard</th><th>Map to op carrier</th></tr></thead><tbody>${carRows || `<tr><td colspan="4" class="empty">No linked carriers.</td></tr>`}</tbody></table>
       <label class="card-sub" style="display:block;margin-top:6px;"><input id="gop-rc-do-restock" type="checkbox" ${_gopRcOpt.restock ? "checked" : ""} onchange="_gopRcOpt.restock=this.checked" /> Restock mapped carriers (TEST op only; RESETS all loads and delivered totals)</label>
-      <div class="card-sub">The server cannot create carriers, so RC carriers must be mapped to existing op carriers. Stock per commodity is capped at 50,000 t.</div>
+      <div class="card-sub">The server cannot create carriers, so RC carriers must be mapped to existing op carriers. Stock per commodity is capped at 60,000 t.</div>
       <div style="margin-top:6px;"><button type="button" class="btn btn-sm btn-nexus-build" onclick="gopAdminRcApply(this)">Apply to op</button></div>`;
     if (typeof syncThemedSelects === "function") syncThemedSelects("#group-op-view");
   }
@@ -15965,7 +15515,7 @@ HTML_UI = r"""<!DOCTYPE html>
     }).filter(s => s.qty > 0) })).filter(s => s.stock.length);
     const stockLines = stock.reduce((n, s) => n + s.stock.length, 0);
     console.debug("[GroupOpAdmin] RC apply (real)", { doTargets, targets: pv.targets.length, added, updated, deactivated, stockCarriers: stock.length, stockLines, clamped });
-    if (!window.confirm(`Apply this build to the op?\n- Targets: ${doTargets ? pv.targets.length + " commodities set" : "unchanged"}\n- Carriers: ${added} added, ${updated} updated${doDeact ? ", " + deactivated + " deactivated" : ""}\n- Onboard stock: ${stockLines} lines on ${stock.length} carrier(s) replaced (loads and delivered untouched)${clamped ? "\n- Some quantities clamp to 50,000 t" : ""}`)) return;
+    if (!window.confirm(`Apply this build to the op?\n- Targets: ${doTargets ? pv.targets.length + " commodities set" : "unchanged"}\n- Carriers: ${added} added, ${updated} updated${doDeact ? ", " + deactivated + " deactivated" : ""}\n- Onboard stock: ${stockLines} lines on ${stock.length} carrier(s) replaced (loads and delivered untouched)${clamped ? "\n- Some quantities clamp to 60,000 t" : ""}`)) return;
     btnEl.disabled = true;
     const msgs = []; let anyErr = false;
     try {
@@ -15989,7 +15539,7 @@ HTML_UI = r"""<!DOCTYPE html>
         const sr = (sres && sres.result) || {};
         console.debug("[GroupOpAdmin] RC apply (real) stock", { ok: !!sr.ok, error: sr.error || null });
         if (sr.ok) _gopBasePin(stock);
-        msgs.push(sr.ok ? `Stock replaced on ${stock.length} carrier(s) (${stockLines} lines).${clamped ? " Some quantities were clamped to 50,000 t." : ""}` : `Stock failed: ${sr.error || "unknown error"}`);
+        msgs.push(sr.ok ? `Stock replaced on ${stock.length} carrier(s) (${stockLines} lines).${clamped ? " Some quantities were clamped to 60,000 t." : ""}` : `Stock failed: ${sr.error || "unknown error"}`);
         if (!sr.ok) anyErr = true;
       } else if (!anyErr) { msgs.push("No onboard cargo to set; stock skipped."); }
     } catch (e) {
@@ -16036,7 +15586,7 @@ HTML_UI = r"""<!DOCTYPE html>
         if (res && res.state) groupOpState = res.state;
         const r = (res && res.result) || {};
         console.debug("[GroupOpAdmin] RC apply restock", { ok: !!r.ok, error: r.error || null });
-        msgs.push(r.ok ? `Restocked ${stock.length} carrier(s); loads/delivered reset.${clamped ? " Some quantities were clamped to 50,000 t." : ""}` : `Restock failed: ${r.error || "unknown error"}`); if (!r.ok) anyErr = true;
+        msgs.push(r.ok ? `Restocked ${stock.length} carrier(s); loads/delivered reset.${clamped ? " Some quantities were clamped to 60,000 t." : ""}` : `Restock failed: ${r.error || "unknown error"}`); if (!r.ok) anyErr = true;
       } else if (doRestock && !stock.length) { msgs.push("Restock skipped: no carriers mapped."); }
     } catch (e) {
       console.debug("[GroupOpAdmin] RC apply exception", e); anyErr = true; msgs.push(`Apply failed: ${e && e.message ? e.message : e}`);
@@ -16145,8 +15695,33 @@ HTML_UI = r"""<!DOCTYPE html>
       au.map(e => `<tr><td>${escAttr(String(e.timestamp || ""))}</td><td>${escAttr(e.action || "")}</td><td>${escAttr(e.by || "")}</td><td>${escAttr(typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail || ""))}</td></tr>`).join("")), null);
   }
 
+  const _gopWrongLoadWarned = new Set();
+  function warnGroupOpWrongLoad(cmdr, asn, loaded) {
+    const names = loaded.map(x => x.commodity).join(", ");
+    const key = `${asn.id}:${names}`;
+    if (_gopWrongLoadWarned.has(key)) return;
+    _gopWrongLoadWarned.add(key);
+    const assigned = (asn.manifest || []).map(x => x.commodity).join(", ");
+    showAppToast(`${cmdr} loaded ${names}, but was assigned ${assigned}.`, "warn");
+  }
+
+  let _gopViewActive = null;
+  function reportGroupOpView() {
+    const view = document.getElementById("group-op-view");
+    const active = !document.hidden && !!view && view.style.display !== "none" && view.offsetParent !== null;
+    if (active === _gopViewActive || !window.pywebview?.api?.group_op_set_view_active) return;
+    _gopViewActive = active;
+    window.pywebview.api.group_op_set_view_active(active);
+  }
+  setInterval(reportGroupOpView, 1000);
+  document.addEventListener("visibilitychange", reportGroupOpView);
+
+  let _gopNotFoundShown = false;
   function renderGroupOp() {
     const connected = !!groupOpState.connected;
+    const notFound = connected && String(groupOpState.last_error || "").toLowerCase().includes("op not found");
+    if (notFound && !_gopNotFoundShown) showAppToast("Group op not found on the server. Check the join code.", "warn");
+    _gopNotFoundShown = notFound;
     const st = groupOpState.status || {};
     const pill = document.getElementById("gop-conn-pill");
     if (pill) {
@@ -16201,6 +15776,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <strong style="font-size:14px;color:var(--fg-primary);">${escAttr(st.build_name || "Group Op")}</strong>
           <span class="card-sub">${deliv.toLocaleString()} / ${req.toLocaleString()} t delivered (${pct.toFixed(1)}%)</span>
+          ${st.build_url ? `<button type="button" class="btn btn-sm" data-copy="${escAttr(st.build_url)}" onclick="copyTextWithCheck(this.dataset.copy, this)" title="${escAttr(st.build_url)}">Copy Raven Link &#10697;</button>` : ""}
         </div>
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;">
           <span style="color:#7dd3fc;font-weight:600;">In Flight: ${inflight.toLocaleString()} t</span>
@@ -16268,9 +15844,14 @@ HTML_UI = r"""<!DOCTYPE html>
                  ${isBackupRep ? `<span class="gop-badge-backup">BACKUP REPLACEMENT</span>` : ""}
                </div>`
             : `<span class="card-sub">&mdash;</span>`;
-          const commCell = a
-            ? (a.manifest || []).map(it => `${escAttr(it.commodity)}: <strong>${Number(it.qty || 0).toLocaleString()} t</strong>`).join("<br/>")
-            : `<span class="card-sub">No active manifest</span>`;
+          const commLines = list => (list || []).map(it => `${escAttr(it.commodity)}: <strong>${Number(it.qty || 0).toLocaleString()} t</strong>`).join("<br/>");
+          const loaded = a ? (groupOpState.load_changes || {})[a.id] : null;
+          if (loaded) warnGroupOpWrongLoad(r.cmdr, a, loaded);
+          const commCell = !a
+            ? `<span class="card-sub">No active manifest</span>`
+            : loaded
+              ? `<div style="color:#fcd34d;font-weight:700;">&#9888; Loaded instead:</div>${commLines(loaded)}<div class="card-sub" style="text-decoration:line-through;">${commLines(a.manifest)}</div>`
+              : commLines(a.manifest);
           const badgeCls = status === "IN_FLIGHT" ? "gop-badge-inflight" : (status === "CLAIMED" ? "gop-badge-claimed" : "inactive");
           const expMs = (a && a.expires_at) ? Date.parse(String(a.expires_at)) : 0;
           const leaseHtml = expMs > 0
@@ -16523,16 +16104,35 @@ class WebView2Api:
             self._plugins = None
         self._load_chime_settings()
         self._load_state()
-        self._backfill_carrier_last_systems()
-        threading.Thread(target=self._seed_navigation_from_journals, daemon=True).start()
-        self._start_watchers()
-        if self._market_intel is not None:
-            threading.Thread(
-                target=self._market_intel.scan_journal_dirs,
-                args=(self._get_journal_dirs(),),
-                daemon=True,
-            ).start()
-        threading.Thread(target=self._timer_chime_loop, daemon=True).start()
+        # Reading journals waits for the window, so it cannot delay it appearing.
+        self._window_shown = threading.Event()
+        threading.Thread(target=self._start_journal_work, daemon=True).start()
+
+    def _start_journal_work(self):
+        """Backfill carriers and start the watchers once the window is up."""
+        started = time.time()
+        shown = self._window_shown.wait(10)
+        if self._stop_event.is_set():
+            return
+        logger.debug("Starting journal work after %.1fs (window shown=%s)", time.time() - started, shown)
+        try:
+            self._backfill_carrier_last_systems()
+            def _seed_later():
+                # Let the window load before reading journal history.
+                if not self._stop_event.wait(5):
+                    self._seed_navigation_from_journals()
+
+            threading.Thread(target=_seed_later, daemon=True).start()
+            self._start_watchers()
+            if self._market_intel is not None:
+                threading.Thread(
+                    target=self._market_intel.scan_journal_dirs,
+                    args=(self._get_journal_dirs(),),
+                    daemon=True,
+                ).start()
+            threading.Thread(target=self._timer_chime_loop, daemon=True).start()
+        except Exception:
+            logger.exception("Journal startup failed")
 
     def copy_to_clipboard(self, text):
         """Copy text to the Windows clipboard via Win32 API."""
@@ -16669,7 +16269,17 @@ class WebView2Api:
                     self.chime_settings["sound_file"] = data.get("sound_file", "")
                     self.chime_settings["jump_complete_sound"] = data.get("jump_complete_sound", "")
                     self.chime_settings["ready_sound"] = data.get("ready_sound", "")
-                logger.debug("Loaded chime_settings.json (muted=%s)", self.chime_settings["muted"])
+                    self.chime_settings["low_fuel_sound"] = data.get("low_fuel_sound", "")
+                    for key in ("jump_complete_volume", "ready_volume", "low_fuel_volume"):
+                        try:
+                            self.chime_settings[key] = max(0, min(100, int(data.get(key, 100))))
+                        except (TypeError, ValueError):
+                            self.chime_settings[key] = 100
+                logger.debug(
+                    "Loaded chime_settings.json (muted=%s, volumes jump=%s ready=%s low_fuel=%s)",
+                    self.chime_settings["muted"], self.chime_settings["jump_complete_volume"],
+                    self.chime_settings["ready_volume"], self.chime_settings["low_fuel_volume"],
+                )
             except Exception as exc:
                 logger.warning("Failed to load chime_settings.json: %s", exc)
         else:
@@ -17245,6 +16855,18 @@ class WebView2Api:
             "FSSDiscoveryScan",
         }
         files_scanned = 0
+        files_skipped = 0
+        # Scan results are cached on disk, so an older journal that has not changed
+        # since it was read does not need reading again.
+        index_path = os.path.join(self._nav_manager.data_dir, "navigation_seed_index.json")
+        seen = {}
+        if self._nav_manager.bodies_cache:
+            try:
+                with open(index_path, "r", encoding="utf-8") as f:
+                    seen = dict(json.load(f))
+            except (OSError, ValueError, TypeError) as exc:
+                logger.debug("No usable nav seed index, reading all journals: %s", exc)
+        index = {}
         try:
             for folder in dirs:
                 try:
@@ -17257,10 +16879,16 @@ class WebView2Api:
                 telem_cutoff = max(0, len(logs) - telemetry_files)
                 for f_idx, fname in enumerate(logs):
                     fpath = os.path.join(folder, fname)
-                    files_scanned += 1
                     is_recent = f_idx >= telem_cutoff
                     allowed_events = telemetry_events if is_recent else history_events
                     try:
+                        stat = os.stat(fpath)
+                        signature = [stat.st_size, stat.st_mtime_ns]
+                        if not is_recent and seen.get(fpath) == signature:
+                            index[fpath] = signature
+                            files_skipped += 1
+                            continue
+                        files_scanned += 1
                         with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                             for line in f:
                                 if (
@@ -17300,14 +16928,18 @@ class WebView2Api:
                                     journal_dir=folder,
                                     is_live=False,
                                 )
+                        index[fpath] = signature
                     except Exception as exc:
                         logger.debug("Nav seed failed reading %s: %s", fpath, exc)
             with self._nav_manager.lock:
                 self._nav_manager._save_bodies_cache()
                 self._nav_manager._save_state()
+            with open(index_path, "w", encoding="utf-8") as f:
+                json.dump(index, f)
             logger.info(
-                "Seeded NavigationManager from %d journal file(s): %d cmdr(s), %d cached system(s)",
+                "Seeded NavigationManager from %d journal file(s), %d unchanged skipped: %d cmdr(s), %d cached system(s)",
                 files_scanned,
+                files_skipped,
                 len(self._nav_manager.cmdr_telemetry),
                 len(self._nav_manager.bodies_cache),
             )
@@ -17780,7 +17412,9 @@ class WebView2Api:
                                         cargo_data = json.load(cf)
                                     if getattr(self, "_rc_sync_engine", None) is not None:
                                         self._rc_sync_engine.on_cargo_file(cargo_data, folder=folder, live=True)
-                                    if getattr(self, "_group_op", None) is not None:
+                                    # One Cargo.json is shared by all games in a folder, so it cannot say whose
+                                    # cargo it is when two commanders play there; purchases cover that case
+                                    if getattr(self, "_group_op", None) is not None and not self._journal_commanders().shared(folder):
                                         self._group_op.on_cargo_file(cargo_data, folder=folder, is_live=True)
                                     break
                                 except json.JSONDecodeError as exc:
@@ -17842,6 +17476,14 @@ class WebView2Api:
                         if len(logs) > 1 and os.path.join(folder, logs[-2]) in self._file_offsets:
                             self._tail_journal_file(os.path.join(folder, logs[-2]), folder)
                         self._tail_journal_file(os.path.join(folder, logs[-1]), folder)
+                        # Other games running on the same Windows account write their own journals
+                        for name in logs[-12:-1]:
+                            other = os.path.join(folder, name)
+                            try:
+                                if time.time() - os.path.getmtime(other) <= 600.0:
+                                    self._tail_journal_file(other, folder)
+                            except OSError:
+                                continue
                     if folder not in seeded_cargo_dirs and getattr(self, "_rc_sync_engine", None) is not None:
                         seeded_cargo_dirs.add(folder)
                         cargo_path = os.path.join(folder, "Cargo.json")
@@ -17861,6 +17503,12 @@ class WebView2Api:
                 except Exception as exc:
                     logger.debug("NavigationManager companion poll error: %s", exc)
             self._stop_event.wait(0.5)
+
+    def _journal_commanders(self):
+        owners = getattr(self, "_journal_owner_map", None)
+        if owners is None:
+            owners = self._journal_owner_map = JournalCommanders()
+        return owners
 
     def _tail_journal_file(self, path, folder, suppress_chime=False):
         if not os.path.isfile(path):
@@ -17934,10 +17582,13 @@ class WebView2Api:
                             logger.debug("Heartbeat event error in %s: %s", path, exc)
                     if getattr(self, "_group_op", None) is not None:
                         try:
-                            gop_cmdr = ""
-                            with self.lock:
-                                cst = self._colonise_state_by_dir.get(folder) or {}
-                                gop_cmdr = str(cst.get("cmdr") or "").strip()
+                            owners = self._journal_commanders()
+                            owners.note(path, ev)
+                            gop_cmdr = owners.get(path)
+                            if not gop_cmdr:
+                                with self.lock:
+                                    cst = self._colonise_state_by_dir.get(folder) or {}
+                                    gop_cmdr = str(cst.get("cmdr") or "").strip()
                             self._group_op.on_journal_event(
                                 ev, folder=folder, cmdr_name=gop_cmdr, is_live=not suppress_chime
                             )
@@ -19170,8 +18821,8 @@ class WebView2Api:
                 "hub_comm_font_size": max(10, min(24, int(self.user_config.get("hub_comm_font_size", 13) or 13))),
                 "hub_comm_modal_width": int(self.user_config.get("hub_comm_modal_width") or 0),
                 "hub_comm_modal_height": int(self.user_config.get("hub_comm_modal_height") or 0),
-                "hub_default_route": [str(s).strip() for s in (self.user_config.get("hub_default_route") or []) if str(s).strip()],
                 "dispatch_disabled_carriers": [str(s).strip().upper() for s in (self.user_config.get("dispatch_disabled_carriers") or []) if str(s).strip()],
+                "local_carrier_status": dict(self.user_config.get("local_carrier_status") or {}),
                 "local_closed_reloads": [str(s).strip() for s in (self.user_config.get("local_closed_reloads") or []) if str(s).strip()],
                 "dispatch_collapsed": dict(self.user_config.get("dispatch_collapsed") or {}),
                 "dispatch_fleet_sort": ("activity" if str(self.user_config.get("dispatch_fleet_sort") or "").strip().lower() == "activity" else "alpha"),
@@ -19488,7 +19139,23 @@ class WebView2Api:
         res = self._galtea_client.refresh_all(selected_hub=target_hub, force=bool(force))
         res["has_api_key"] = True
         res["local_carriers"] = local_carriers
+        if derive_landmarks is not None:
+            last_hub, last_500ly = derive_landmarks(self._get_bridge_chain())
+            res["landmarks"] = {"last_hub": last_hub, "last_500ly": last_500ly}
         return res
+
+    def _get_bridge_chain(self):
+        """Every system on the Galtean bridge, colonised ones included."""
+        client = getattr(self, "_galtea_client", None)
+        if client is None or not client.has_api_key():
+            return []
+        res = client.get_bridge(colonised=True)
+        data = res.get("data") if res.get("ok") else None
+        systems = data.get("systems") if isinstance(data, dict) else None
+        if not isinstance(systems, list):
+            logger.debug("Bridge chain unavailable: %s", res.get("error") or res.get("status"))
+            return []
+        return systems
 
     def galtea_fetch_hub(self, system_name, force=False):
         if getattr(self, "_galtea_client", None) is None:
@@ -19655,6 +19322,37 @@ class WebView2Api:
             self._save_user_config()
         logger.debug("Saved dispatch_disabled_carriers=%s to user_config", cleaned)
         return {"ok": True, "callsigns": cleaned}
+
+    def get_game_journal_warnings(self):
+        """Running games that have no journal of their own (see game_watch)."""
+        if game_watch is None:
+            return []
+        try:
+            warnings = game_watch.check()
+        except Exception as exc:
+            logger.warning("Game journal check failed: %s", exc)
+            return []
+        if warnings != getattr(self, "_journal_warnings", []):
+            self._journal_warnings = warnings
+            logger.warning("Games not writing a journal: %s", warnings or "none now")
+        return warnings
+
+    def set_local_carrier_status(self, callsign, status):
+        """Status set by hand on the Dispatch tab; blank returns to automatic."""
+        cs = str(callsign or "").strip().upper()
+        value = str(status or "").strip().lower()
+        if not cs or value not in ("", "free", "listed", "loading", "loaded", "busy"):
+            return {"ok": False}
+        with self.lock:
+            table = dict(self.user_config.get("local_carrier_status") or {})
+            if value:
+                table[cs] = value
+            else:
+                table.pop(cs, None)
+            self.user_config["local_carrier_status"] = table
+            self._save_user_config()
+        logger.info("Dispatch status for %s set to %s", cs, value or "automatic")
+        return {"ok": True}
 
     def set_local_closed_reloads(self, keys):
         cleaned = []
@@ -20676,7 +20374,93 @@ class WebView2Api:
             "missions": active_missions,
         }
 
+    def add_local_reload(self, url, callsign, carrier_name=""):
+        """Queue a reload from a Raven Colonial link someone shared, for one of our carriers."""
+        cs = str(callsign or "").strip().upper()
+        build_id = parse_ravencolonial_build_id(str(url or ""))
+        if not cs or not re.fullmatch(r"[0-9a-fA-F-]{36}", build_id or ""):
+            return {"ok": False, "error": "That is not a Raven Colonial build link."}
+        rc_cmdr, rc_api_key = self._get_ravencolonial_auth()
+        try:
+            build = fetch_ravencolonial_build(build_id, rc_cmdr=rc_cmdr, rc_api_key=rc_api_key)
+        except Exception as exc:
+            logger.warning("add_local_reload: could not load build %s: %s", build_id, exc)
+            return {"ok": False, "error": "Raven Colonial could not load that build."}
+        with self.lock:
+            rows = [r for r in (self.user_config.get("local_manual_reloads") or []) if r.get("build_id") != build_id]
+            rows.append({"build_id": build_id, "callsign": cs, "carrier_name": str(carrier_name or cs)})
+            self.user_config["local_manual_reloads"] = rows
+            self._save_user_config()
+        logger.info("Added reload %s (%s) for carrier %s", build_id, build.get("build_name"), cs)
+        return {"ok": True}
+
+    def remove_local_reload(self, build_id):
+        bid = str(build_id or "").strip()
+        with self.lock:
+            rows = [r for r in (self.user_config.get("local_manual_reloads") or []) if r.get("build_id") != bid]
+            self.user_config["local_manual_reloads"] = rows
+            self._save_user_config()
+        logger.info("Removed added reload %s", bid)
+        return {"ok": True}
+
+    def _with_manual_reloads(self, result):
+        """Merge reloads added by link into the Raven Colonial queue."""
+        with self.lock:
+            rows = [dict(r) for r in (self.user_config.get("local_manual_reloads") or []) if isinstance(r, dict)]
+        if not rows:
+            return result
+        rc_cmdr, rc_api_key = self._get_ravencolonial_auth()
+        known = {b.get("build_id"): b for b in result.get("builds") or []}
+        added = []
+        for row in rows:
+            bid = row.get("build_id")
+            fc = {"name": row.get("callsign"), "displayName": row.get("carrier_name")}
+            card = known.get(bid)
+            if card is not None:
+                result["builds"].remove(card)
+            try:
+                build = fetch_ravencolonial_build(bid, rc_cmdr=rc_cmdr, rc_api_key=rc_api_key)
+            except Exception as exc:
+                logger.warning("Added reload %s could not be loaded: %s", bid, exc)
+                build = {}
+            if card is None:
+                card = {key: build.get(key) for key in (
+                    "build_name", "system_name", "body_name", "sum_need", "max_need", "progress_pct")}
+                card["build_name"] = card["build_name"] or f"Build {bid[:8]} (could not load)"
+                card.update(build_id=bid, build_url=f"https://ravencolonial.com/#build={bid}", linked_fcs=[])
+            card.update(self._reload_load_state(build, row.get("callsign")))
+            # The chosen carrier goes first so Commodities uses it.
+            card["linked_fcs"] = [fc] + [f for f in card.get("linked_fcs") or [] if f.get("name") != fc["name"]]
+            card["manual"] = True
+            added.append(card)
+        # Added reloads stay listed even if the commander query failed.
+        return {**result, "ok": True, "builds": added + (result.get("builds") or [])}
+
+    @staticmethod
+    def _reload_load_state(build, callsign):
+        """How much of a reload is aboard its carrier.
+
+        Raven only counts deliveries to the site, so a full carrier would
+        otherwise still read as 0%.
+        """
+        if build.get("complete"):
+            return {"complete": True, "progress_pct": 100.0, "sum_need": 0}
+        cs = str(callsign or "").upper()
+        carrier = next((f for f in build.get("linked_fc_details") or []
+                        if str(f.get("name") or "").upper() == cs), None)
+        items = [i for i in build.get("all_items") or [] if int(i.get("needed") or 0) > 0]
+        if carrier is None or not items:
+            return {}  # carrier not linked on Raven: its cargo is unknown
+        aboard = carrier.get("cargo") or {}
+        total = sum(int(i["needed"]) for i in items)
+        loaded = sum(min(int(i["needed"]), int(aboard.get(str(i["key"]).lower()) or 0)) for i in items)
+        return {"loaded": loaded >= total, "progress_pct": int(loaded * 1000 / total) / 10, "sum_need": total - loaded,
+                "on_carrier": True}
+
     def fetch_cmdr_reload_builds(self):
+        return self._with_manual_reloads(self._fetch_linked_reload_builds())
+
+    def _fetch_linked_reload_builds(self):
         rc_cmdr, rc_api_key = self._get_ravencolonial_auth()
         if not rc_cmdr and not rc_api_key:
             logger.debug("fetch_cmdr_reload_builds: no Raven Colonial credentials configured")
@@ -21057,20 +20841,6 @@ class WebView2Api:
             self._save_user_config()
         logger.debug("Saved hub_comm_modal_size=%dx%d to user_config", w, h)
         return {"ok": True, "width": w, "height": h}
-
-    def set_hub_default_route(self, systems):
-        if isinstance(systems, str):
-            raw_list = systems.splitlines()
-        elif isinstance(systems, (list, tuple)):
-            raw_list = systems
-        else:
-            raw_list = []
-        cleaned = [str(s or "").strip() for s in raw_list if str(s or "").strip()]
-        with self.lock:
-            self.user_config["hub_default_route"] = cleaned
-            self._save_user_config()
-        logger.info("Saved hub_default_route (%d hop(s)): %s", len(cleaned), cleaned)
-        return {"ok": True, "route": cleaned}
 
     def get_carrier_market_orders(self, callsign=""):
         cs = str(callsign or "").strip().upper()
@@ -21853,6 +21623,123 @@ class WebView2Api:
             cids, len(route), total_hops, initial_idx, start_dest,
             f" [dest_body={clean_body}]" if clean_body else "",
         )
+        return self.get_carriers()
+
+    def get_fleet_finance(self):
+        """Carrier and commander credits; new journals are read in the background."""
+        if FleetFinance is None:
+            return {"ok": False, "error": "Fleet finance module not available."}
+        with self.lock:
+            ledger = getattr(self, "_finance", None)
+            if ledger is None:
+                ledger = self._finance = FleetFinance(os.path.join(DATA_DIR, "fleet_finance.json"))
+        # Looking for changed journals costs a moment, so not on every refresh.
+        if time.time() - getattr(self, "_finance_checked", 0.0) >= 10.0:
+            self._finance_checked = time.time()
+            ledger.start_scan(self._get_journal_dirs())
+        with self.lock:
+            ignored = set(self.user_config.get("ignored_commanders") or {})
+            goals = dict(self.user_config.get("carrier_credit_goals") or {})
+        out = ledger.summary(ignored)
+        for commander in out["commanders"]:
+            for carrier in commander["carriers"]:
+                carrier["goal"] = goals.get(carrier["id"], 0)
+        return out
+
+    def set_carrier_goal(self, carrier_id, amount):
+        """Credit balance a carrier should hold; 0 removes the goal."""
+        cid = str(carrier_id or "").strip()
+        try:
+            value = max(0, int(amount or 0))
+        except (TypeError, ValueError):
+            return {"ok": False}
+        if not cid:
+            return {"ok": False}
+        with self.lock:
+            goals = dict(self.user_config.get("carrier_credit_goals") or {})
+            if value:
+                goals[cid] = value
+            else:
+                goals.pop(cid, None)
+            self.user_config["carrier_credit_goals"] = goals
+            self._save_user_config()
+        logger.info("Credit goal for carrier %s set to %d", cid, value)
+        return {"ok": True, "goal": value}
+
+    def plan_carrier_route(self, carrier_id, destination, dest_body="", current_system="", use_bridge=True):
+        """Work out and save a carrier's route in one step (see route_planner)."""
+        cid = str(carrier_id or "").strip()
+        dest = str(destination or "").strip()
+        if not cid or plan_route is None:
+            return {"ok": False, "hops": [], "error": "Route planner not available."}
+        with self.lock:
+            carrier = dict(self.carriers.get(cid) or {})
+            last_system = str((self.user_config.get("carrier_last_systems") or {}).get(cid) or "")
+            fuel = carrier.get("tritium_depot")
+            if fuel is None:
+                fuel = (self.user_config.get("carrier_tritium_depot") or {}).get(cid)
+            cargo = carrier.get("cargo_info")
+            if cargo is None:
+                cargo = (self.user_config.get("carrier_cargo") or {}).get(cid)
+        if isinstance(cargo, dict):
+            cargo = cargo.get("used", cargo.get("total", 0))
+        start = ""
+        # A scheduled jump means the route starts where the carrier is going.
+        pending = str(carrier.get("destination") or "") if float(carrier.get("departure_ts") or 0) > time.time() else ""
+        for name in (pending, carrier.get("system"), current_system, last_system):
+            name = str(name or "").strip()
+            if name and name.lower() != "unknown":
+                start = name
+                break
+        systems = self._get_bridge_chain() if use_bridge else []
+        start, dest = system_name(start, systems), system_name(dest, systems)
+        if start and start.lower() == dest.lower() and not str(dest_body or "").strip():
+            return {"ok": False, "hops": [start], "error": f"The carrier is already going to {dest}."}
+        names = {start.lower(), dest.lower()} | {str(s.get("system_name") or "").lower() for s in systems
+                                                 if s.get("hub") or s.get("point_500ly")}
+        self._capture_navroute_coords_for_systems(names - {""})
+        with self.lock:
+            coords = {
+                k: v["coords"]
+                for k, v in (self.user_config.get("bridge_system_coords") or {}).items()
+                if isinstance(v, dict) and isinstance(v.get("coords"), list) and len(v["coords"]) == 3
+            }
+
+        short_of_fuel = []
+
+        def _solve(a, b):
+            out = self.calculate_galtea_route(a, b, cargo or 0, 1000 if fuel is None else fuel)
+            if out.get("insufficient_fuel"):
+                short_of_fuel.append(a)
+            return out
+
+        logger.debug("plan_carrier_route: %s %s -> %s (%d bridge systems)", cid, start, dest, len(systems))
+        res = plan_route(start, dest, systems, coords, _solve)
+        if res["ok"]:
+            res["warning"] = "Ananke says there is not enough Tritium for this route." if short_of_fuel else ""
+            res["previous"] = {
+                "route": list(carrier.get("route") or []),
+                "route_index": int(carrier.get("route_index") or 0),
+                "dest_body": str(carrier.get("route_dest_body") or ""),
+            }
+            res["carriers"] = self.set_carrier_route([cid], "\n".join(res["hops"]), dest_body)
+        return res
+
+    def restore_carrier_route(self, carrier_id, previous):
+        """Undo plan_carrier_route."""
+        cid = str(carrier_id or "").strip()
+        previous = previous or {}
+        route = [str(s) for s in previous.get("route") or []]
+        if not route:
+            return self.clear_carrier_route(cid)
+        with self.lock:
+            carrier = self.carriers.get(cid)
+            if carrier is not None:
+                carrier["route"] = route
+                carrier["route_index"] = int(previous.get("route_index") or 0)
+                carrier["route_dest_body"] = str(previous.get("dest_body") or "")
+        self._save_state()
+        logger.info("Restored previous route for %s (%d systems)", cid, len(route))
         return self.get_carriers()
 
     def fetch_galtea_route(self, url):
@@ -24683,6 +24570,11 @@ class WebView2Api:
         res = self._group_op.disconnect()
         return {"result": res, "state": self._group_op.get_state()}
 
+    def group_op_set_view_active(self, active):
+        if self._group_op is not None:
+            self._group_op.set_view_active(bool(active))
+        return {"ok": True}
+
     def group_op_refresh(self):
         if self._group_op is None:
             return {"ok": False, "error": "Group Op module is not available."}
@@ -24941,6 +24833,7 @@ def main():
         background_color="#090d16",
     )
     api._window = win
+    win.events.shown += api._window_shown.set
 
     def _on_closing():
         try:
