@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -133,7 +134,7 @@ except ImportError:
     webview = None
 
 APP_TITLE = "EDLogistics (WebView2)"
-APP_VERSION = "2.5.8"
+APP_VERSION = "2.5.9"
 RAVEN_COLONIAL_API_BASE = "https://ravencolonial.net"
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -3540,9 +3541,19 @@ HTML_UI = r"""<!DOCTYPE html>
           <div class="dispatch-panel" data-section="reloads">
             <div class="dispatch-panel-hdr collapsible" onclick="toggleDispatchSection('reloads', event)">
               <span class="dispatch-panel-title"><span class="dispatch-collapse-icon">&#9662;</span> Open Reload Queue</span>
+              <span id="dispatch-reloads-summary" class="card-sub"></span>
             </div>
             <div id="dispatch-reloads-list" class="dispatch-panel-body" style="display:flex;flex-direction:column;gap:6px;">
               <div class="empty">No open reloads.</div>
+            </div>
+          </div>
+          <div class="dispatch-panel" data-section="side-reloads">
+            <div class="dispatch-panel-hdr collapsible" onclick="toggleDispatchSection('side-reloads', event)">
+              <span class="dispatch-panel-title"><span class="dispatch-collapse-icon">&#9662;</span> Side Reloads</span>
+              <span id="dispatch-side-reloads-summary" class="card-sub"></span>
+            </div>
+            <div id="dispatch-side-reloads-list" class="dispatch-panel-body" style="display:flex;flex-direction:column;gap:6px;">
+              <div class="empty">No open side reloads.</div>
             </div>
           </div>
         </div>
@@ -4526,6 +4537,7 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="modal-actions">
+      <button class="btn" style="margin-right:auto;" onclick="stopChimes()">&#9632; Stop Sound</button>
       <button class="btn" onclick="closeChimeModal()">Cancel</button>
       <button class="btn" onclick="saveChimeSettings()">Save</button>
     </div>
@@ -8228,7 +8240,7 @@ HTML_UI = r"""<!DOCTYPE html>
       if (seq === carriersMutationSeq) {
         carriers = fresh;
         renderCards();
-        const sig = (carriers || []).map(c => `${c.carrier_id}:${c.system || ""}:${c.body || ""}:${c.destination || ""}:${c.departure_ts || 0}:${c.cooldown_ts || 0}`).join("|");
+        const sig = (carriers || []).map(c => `${c.carrier_id}:${c.system || ""}:${c.body || ""}:${c.destination || ""}:${c.dest_body || ""}:${c.departure_ts || 0}:${c.cooldown_ts || 0}`).join("|");
         if (sig !== _lastDispatchCarriersSig) {
           _lastDispatchCarriersSig = sig;
           if (fleetMode === "dispatch" && openDispatchMenuCallsign === null && typeof renderDispatch === "function") {
@@ -9653,8 +9665,15 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById("chime-modal").classList.add("open");
   }
 
+  async function stopChimes() {
+    if (window.pywebview && window.pywebview.api) {
+      await window.pywebview.api.stop_chimes();
+    }
+  }
+
   function closeChimeModal() {
     document.getElementById("chime-modal").classList.remove("open");
+    stopChimes();
   }
 
   async function browseChimeSound(inputId) {
@@ -10322,6 +10341,32 @@ HTML_UI = r"""<!DOCTYPE html>
     const clean = String(name || "").trim();
     const m = clean.match(/^(.* [A-Z]{2}-[A-Z] [a-h](?:\d+-)?\d+) .+$/i);
     return m ? m[1] : clean;
+  }
+
+  // Bridge rows in route order: every system until `limit` without a carrier are
+  // listed. Past that: systems with a carrier, 500 LY points short of the next
+  // hub, and the next hub.
+  function _pickBridgeRows(rows, nextHubIdx, limit) {
+    let open = 0;
+    return rows.filter((it, i) => {
+      if (it.isDeployed || it.userDeployedCarriers.length > 0) return true;
+      if (!it.isCompleted && open < limit) { open++; return true; }
+      if (i === nextHubIdx) return true;
+      return it.is500ly && !it.isCompleted && (nextHubIdx < 0 || i < nextHubIdx);
+    });
+  }
+
+  // Whether a carrier counts as at its hub job: in the hub system and at one of
+  // the job's assigned bodies. A pending jump counts as where it will arrive.
+  function _hubDeployCheck(hubSys, jobBodies, pos) {
+    const hub = _plainSystemName(hubSys);
+    const jumping = !!String(pos.destination || "").trim();
+    const sys = _plainSystemName(jumping ? pos.destination : pos.system);
+    const wanted = (jobBodies || []).map(b => formatShortBodyJs(hub, b).toLowerCase()).filter(Boolean);
+    const body = formatShortBodyJs(hub, jumping ? pos.destBody : pos.body);
+    const inSystem = !!hub && sys.toLowerCase() === hub.toLowerCase();
+    const onBody = !wanted.length || wanted.includes(body.toLowerCase());
+    return { ok: inSystem && onBody, inSystem, onBody, jumping, body };
   }
 
   async function refreshHubJobMarketStatus(force = false) {
@@ -12389,18 +12434,31 @@ HTML_UI = r"""<!DOCTYPE html>
                 const carrierDestSys = (liveC && liveC.destination)
                   ? String(liveC.destination)
                   : ((cm && cm.local && cm.local.destination) ? String(cm.local.destination) : "");
-                const hubNorm = _plainSystemName(hubSysName).toLowerCase();
-                const isInHubSystem = !!(hubNorm && _plainSystemName(carrierCurSys).toLowerCase() === hubNorm);
-                const isJumpingToHub = !!(hubNorm && _plainSystemName(carrierDestSys).toLowerCase() === hubNorm);
+                const carrierPos = liveC
+                  ? { system: carrierCurSys, body: liveC.body, destination: liveC.destination, destBody: liveC.dest_body }
+                  : { system: carrierCurSys,
+                      body: (cm && cm.local && cm.local.body) || (cm && cm.portal && (cm.portal.body || (cm.portal.location && cm.portal.location.body))) || "",
+                      destination: cm && cm.local && cm.local.destination,
+                      destBody: cm && cm.local && cm.local.dest_body };
+                const jobBodyList = jobBodies ? jobBodies.split(", ") : [];
+                const check = _hubDeployCheck(hubSysName, jobBodyList, carrierPos);
+                const wantBody = jobBodyList.join(" or ");
+                const wantPlace = `${hubSysName}${wantBody ? ` body ${wantBody}` : ""}`;
+                const nowPlace = check.jumping
+                  ? `jumping to ${formatSystemAndBodyJs(carrierDestSys, carrierPos.destBody)}`
+                  : `at ${formatSystemAndBodyJs(carrierCurSys, carrierPos.body)}`;
                 // Without a Raven Colonial manifest there is nothing to check the market against.
                 const marketSet = !j.raven_url || !!(_hubJobMarketStatus[cCallsign] || {}).market_set;
-                const canMarkDeployed = marketSet && (isInHubSystem || isJumpingToHub);
-                const markTitle = !(isInHubSystem || isJumpingToHub)
-                  ? `Request a jump to ${hubSysName} first (currently in ${carrierCurSys || "Unknown"}${carrierDestSys ? `, jumping to ${carrierDestSys}` : ""})`
+                const canMarkDeployed = marketSet && check.ok;
+                const markTitle = !check.ok
+                  ? `Request a jump to ${wantPlace} first (currently ${nowPlace})`
                   : (!marketSet
                       ? "Set the carrier market first"
-                      : `Mark deployed at ${hubSysName}${isInHubSystem ? "" : " (jump requested)"}`);
+                      : `Mark deployed at ${wantPlace}${check.jumping ? " (jump requested)" : ""}`);
                 ownActionBtns += `<button type="button" class="btn btn-sm ${canMarkDeployed ? "btn-nexus-build" : "btn-mark-deployed-disabled"}" ${canMarkDeployed ? "" : "disabled"} title="${escAttr(markTitle)}" onclick="runGalteaHubCarrierAction('deployed','${escAttr(cCallsign)}')">Mark Deployed</button>`;
+                if (check.inSystem && !check.onBody) {
+                  ownActionBtns += `<span style="color:#fde047;font-size:11px;font-weight:600;white-space:nowrap;">${check.jumping ? "Jumping to" : "At"} ${escAttr(check.body ? `body ${check.body}` : "an unknown body")}, job needs ${escAttr(wantBody)}</span>`;
+                }
               } else {
                 ownActionBtns += `<button type="button" class="btn btn-sm btn-undeploy" onclick="confirmUndeployHubCarrier('${escAttr(cCallsign)}','${escAttr(cName)}')">Undeploy</button>`;
               }
@@ -12516,6 +12574,8 @@ HTML_UI = r"""<!DOCTYPE html>
         const isDeployed = Boolean(
           sObj.deployed ||
           sObj.deployed_at ||
+          sObj.callsign ||
+          sObj.carrier_name ||
           rsDeployed ||
           fleetDeployed.length > 0 ||
           (sObj.status && /deploy/i.test(String(sObj.status)))
@@ -12540,12 +12600,14 @@ HTML_UI = r"""<!DOCTYPE html>
             return carrierNameByCs.get(p.toUpperCase()) || p;
           }).join(", ");
         }
-        const deployedLabel = fleetNames.length ? fleetNames.join(", ") : rsLabel;
-        return { sObj, sName, sLower, notesStr, isDeployed, isCompleted, is500ly, isHub, isStarPrimary, deployedLabel, userDeployedCarriers, idx };
+        const rsCs = String(sObj.callsign || "").trim().toUpperCase();
+        const rsName = String(sObj.carrier_name || "").trim() || carrierNameByCs.get(rsCs) || rsCs;
+        const inFleet = fleetDeployed.some(fc => String(fc.callsign || "").trim().toUpperCase() === rsCs);
+        const deployedNames = (rsName && !inFleet) ? fleetNames.concat(rsName) : fleetNames;
+        const deployedLabel = deployedNames.length ? deployedNames.join(", ") : rsLabel;
+        const deployedBy = String(sObj.cmdr_name || "").trim();
+        return { deployedBy, sObj, sName, sLower, notesStr, isDeployed, isCompleted, is500ly, isHub, isStarPrimary, deployedLabel, userDeployedCarriers, idx };
       });
-
-      let firstUndeployedIdx = annotated.findIndex(it => !it.isCompleted && !it.isDeployed);
-      if (firstUndeployedIdx < 0) firstUndeployedIdx = annotated.length;
 
       const userLastHub = String((dispatchState.landmarks || {}).last_hub || "").trim();
       const userLastHubLower = userLastHub.toLowerCase();
@@ -12601,28 +12663,8 @@ HTML_UI = r"""<!DOCTYPE html>
           _fetchBridgeActiveBuildIfNeeded(annotated[0].sName);
         }
       }
-      // Show systems with User's carriers deployed to them, and keep 500LY systems between Last Hub and Next Hub
-      for (const it of annotated) {
-        if (it.idx < firstUndeployedIdx && !seenIdx.has(it.idx)) {
-          const isBetweenHubs500 = it.is500ly && (lastHubIdx < 0 || it.idx > lastHubIdx) && (nextHubIdx < 0 || it.idx < nextHubIdx);
-          if (it.userDeployedCarriers.length > 0 || isBetweenHubs500) {
-            displayItems.push(it);
-            seenIdx.add(it.idx);
-          }
-        }
-      }
-      const nextSlice = annotated.slice(firstUndeployedIdx, firstUndeployedIdx + 15);
-      for (const it of nextSlice) {
-        if (nextHubIdx >= 0 && it.idx > nextHubIdx && it.is500ly) continue;
+      for (const it of _pickBridgeRows(annotated, nextHubIdx, 15)) {
         if (!seenIdx.has(it.idx)) {
-          displayItems.push(it);
-          seenIdx.add(it.idx);
-        }
-      }
-      for (let i = firstUndeployedIdx + 15; i < annotated.length; i++) {
-        const it = annotated[i];
-        if (nextHubIdx >= 0 && it.idx > nextHubIdx && it.is500ly) continue;
-        if ((it.userDeployedCarriers.length > 0 || it.is500ly || (nextHubIdx >= 0 && it.idx === nextHubIdx)) && !seenIdx.has(it.idx)) {
           displayItems.push(it);
           seenIdx.add(it.idx);
         }
@@ -12655,7 +12697,7 @@ HTML_UI = r"""<!DOCTYPE html>
               sLower: user500lyLower,
               notesStr: "500LY",
               isDeployed: (deployedBySys.get(user500lyLower) || []).length > 0,
-              isCompleted: false,
+              isCompleted: true,  // the landmark is a colonised system
               is500ly: true,
               isHub: false,
               isStarPrimary: false,
@@ -12694,7 +12736,7 @@ HTML_UI = r"""<!DOCTYPE html>
         bridgeEl.innerHTML = `<div class="empty">No bridge systems available to deploy.</div>`;
       } else {
         bridgeEl.innerHTML = displayItems.map(it => {
-          const { sObj, sName, sLower, notesStr, isDeployed, is500ly, isStarPrimary, deployedLabel, userDeployedCarriers, _isTopHub, _isNextHub } = it;
+          const { sObj, sName, sLower, notesStr, isDeployed, is500ly, isStarPrimary, deployedLabel, deployedBy, userDeployedCarriers, _isTopHub, _isNextHub } = it;
           const nick = String(_bridgeSysNicknames[sLower] || "").trim();
           const titleHtml = nick && nick.toLowerCase() !== sLower
             ? `${escAttr(nick)} <span class="card-sub" style="font-weight:400;">(${escAttr(sName)})</span>`
@@ -12723,7 +12765,7 @@ HTML_UI = r"""<!DOCTYPE html>
             _isNextHub ? `<span class="dispatch-badge" style="font-size:10px;padding:1px 5px;color:#7dd3fc;border-color:rgba(125,211,252,0.45);background:rgba(56,189,248,0.12);">Next Hub</span>` : "",
             is500ly ? `<span class="dispatch-badge" style="font-size:10px;padding:1px 5px;color:#38bdf8;border-color:rgba(56,189,248,0.45);">500LY</span>` : "",
             isStarPrimary ? `<span class="dispatch-badge star-primary" style="font-size:10px;padding:1px 5px;">&#9733; Star Primary</span>` : "",
-            isDeployed ? `<span class="dispatch-badge free" style="font-size:10px;padding:1px 5px;">Deployed${deployedLabel ? `: ${escAttr(deployedLabel)}` : ""}</span>` : "",
+            isDeployed ? `<span class="dispatch-badge free" style="font-size:10px;padding:1px 5px;"${deployedBy ? ` title="CMDR ${escAttr(deployedBy)}"` : ""}>Deployed${deployedLabel ? `: ${escAttr(deployedLabel)}` : ""}</span>` : "",
             enRouteLabel ? `<span class="dispatch-badge local" style="font-size:10px;padding:1px 5px;">En Route: ${escAttr(enRouteLabel)}</span>` : "",
           ].filter(Boolean).join("");
           const activeBuildEntry = (it._isNextClaim || it.idx === 0) ? (_bridgeActiveBuilds[sLower] || null) : null;
@@ -12769,7 +12811,7 @@ HTML_UI = r"""<!DOCTYPE html>
           if (!notInSysCarrier && !_isTopHub) {
             routeBtnHtml = `<button type="button" class="btn btn-sm ${enRouteCarriers.length ? "btn-route-set" : "btn-route-hub"}" data-dest="${escAttr(sName)}" onclick="pickCarrierAndRoute(this.dataset.dest)" title="Route a carrier to ${escAttr(sName)} without deploying it">Route</button>`;
           }
-          const hideDeployBtn = Boolean(_isTopHub || userDeployedCarriers.length > 0 || ((it._isNextClaim || it.idx === 0) && isDeployed));
+          const hideDeployBtn = Boolean(_isTopHub || it.isCompleted || isDeployed || userDeployedCarriers.length > 0);
           const deployBtnHtml = hideDeployBtn
             ? ""
             : `<button type="button" class="btn btn-sm btn-nexus-build" onclick="openGalteaBridgeDeployModal('','${escAttr(sName)}')">Deploy</button>`;
@@ -12803,48 +12845,73 @@ HTML_UI = r"""<!DOCTYPE html>
       }
     }
 
-    // Open Reloads
-    const reloadsEl = document.getElementById("dispatch-reloads-list");
-    if (reloadsEl) {
-      const rData = dispatchState.reloads || {};
-      const mainR = _normalizeList(rData.reloads || rData, ["reloads", "queue", "items"]).map(r => ({ ...r, _side: false }));
-      const sideR = _normalizeList(rData.side_reloads, ["side_reloads"]).map(r => ({ ...r, _side: true }));
-      const allR = [...mainR, ...sideR];
-      if (!allR.length) {
-        reloadsEl.innerHTML = `<div class="empty">No open reloads.</div>`;
-      } else {
-        reloadsEl.innerHTML = allR.map(r => {
-          const rid = String(r.id || r.request_id || "");
-          const label = `${r.carrier_name || r.callsign || "Carrier"}${r._side ? " [Side]" : ""}`;
-          const statusUpper = String(r.status || "").trim().toUpperCase();
-          const statusCls = statusUpper === "REQUESTED"
-            ? "reload-requested"
-            : (statusUpper === "LOADING" ? "reload-loading" : "inactive");
-          const statusBadge = statusUpper
-            ? `<span class="dispatch-badge ${statusCls}">${escAttr(statusUpper)}</span>`
-            : "";
-          const loaders = Array.isArray(r.claimed_by) && r.claimed_by.length ? `Loaders: ${r.claimed_by.join(", ")}` : "";
-          const sub = [r.loading_system, r.loading_location, r.build_type, r.refuel ? `Refuel: ${r.refuel}` : "", loaders].filter(Boolean).join(" | ");
-          const showManifestBtn = r.raven_url
-            ? `<button type="button" class="btn btn-sm btn-nexus-build" data-url="${escAttr(r.raven_url)}" onclick="openReloadInCarrierLoad(this.dataset.url)">Show Manifest</button>`
-            : "";
-          const ownBtns = r.own && rid ? `
-            ${!r._side ? `<button type="button" class="btn btn-sm" onclick="openGalteaReloadModal('update_reload','${escAttr(r.callsign || "")}','${escAttr(r.carrier_name || "")}','${escAttr(rid)}')">Update</button>` : ""}
-            <button type="button" class="btn btn-sm" style="color:#fca5a5;" onclick="cancelGalteaReload('${escAttr(rid)}', ${r._side ? "true" : "false"})">Cancel</button>` : "";
-          const rightCol = (showManifestBtn || ownBtns || statusBadge)
-            ? `<div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">${showManifestBtn}${ownBtns}${statusBadge}</div>`
-            : "";
-          return `
-            <div class="dispatch-opp-item">
-              <div style="min-width:0;">
-                <div style="font-size:12px;font-weight:700;color:${r.own ? "#86efac" : "var(--fg-primary)"};">${escAttr(label)}</div>
-                <div class="card-sub">${escAttr(sub)}</div>
-              </div>
-              ${rightCol}
-            </div>`;
-        }).join("");
-      }
+    // Open Reloads and Side Reloads
+    const rData = dispatchState.reloads || {};
+    _renderReloadPane("dispatch-reloads", _normalizeList(rData.reloads || rData, ["reloads", "queue", "items"]), false);
+    _renderReloadPane("dispatch-side-reloads", _normalizeList(rData.side_reloads, ["side_reloads"]), true);
+  }
+
+  // How long ago a reload was requested, from seconds.
+  function _fmtReloadAge(sec) {
+    const mins = Math.floor(Math.max(0, sec) / 60);
+    const days = Math.floor(mins / 1440);
+    const hours = Math.floor((mins % 1440) / 60);
+    if (days) return `${days}d ${hours}h`;
+    if (hours) return `${hours}h ${mins % 60}m`;
+    return mins ? `${mins}m` : "under 1m";
+  }
+
+  function _renderReloadPane(idBase, list, side) {
+    const listEl = document.getElementById(`${idBase}-list`);
+    const sumEl = document.getElementById(`${idBase}-summary`);
+    if (sumEl) sumEl.textContent = `${list.length} open`;
+    if (!listEl) return;
+    if (!list.length) {
+      listEl.innerHTML = `<div class="empty">No open ${side ? "side reloads" : "reloads"}.</div>`;
+      return;
     }
+    listEl.innerHTML = list.map(r => {
+      const rid = String(r.id || r.request_id || "");
+      const label = r.carrier_name || r.callsign || "Carrier";
+      const statusUpper = String(r.status || "").trim().toUpperCase();
+      // Being listed already means requested; only other states get a badge.
+      const statusBadge = statusUpper && statusUpper !== "REQUESTED"
+        ? `<span class="dispatch-badge ${statusUpper === "LOADING" ? "reload-loading" : "inactive"}">${escAttr(statusUpper)}</span>`
+        : "";
+      const loaders = Array.isArray(r.claimed_by) && r.claimed_by.length ? `Loaders: ${r.claimed_by.join(", ")}` : "";
+      const loadAt = [r.loading_location, r.loading_system].filter(Boolean).join(", ");
+      const askedTs = _parseIsoSecJs(r.created_at);
+      const age = askedTs ? _fmtReloadAge(Date.now() / 1000 - askedTs) : "";
+      // Galtean Dispatch does not say where a carrier is; journals do for your own.
+      const carrierSys = r.own ? _resolveLocalCarrierRouteTarget(r.callsign).curSys : "";
+      const there = !!(carrierSys && carrierSys.toLowerCase() === String(r.loading_system || "").toLowerCase());
+      const carrierTxt = carrierSys ? (there ? "Carrier there" : `Carrier in ${carrierSys}`) : "";
+      // Break lines between facts, not inside a system name; only the loader list may wrap.
+      const whole = v => v ? `<span style="white-space:nowrap;">${escAttr(v)}</span>` : "";
+      const sub = [whole(r.build_type), whole(r.refuel ? `Refuel: ${r.refuel}` : ""), whole(carrierTxt), escAttr(loaders)].filter(Boolean).join(" | ");
+      const copyBtn = r.loading_system
+        ? `<button type="button" class="btn btn-sm" style="padding:0 5px;" title="Copy ${escAttr(r.loading_system)}" data-copy="${escAttr(r.loading_system)}" onclick="copyText(this.dataset.copy, this)">&#10697;</button>`
+        : "";
+      const showManifestBtn = r.raven_url
+        ? `<button type="button" class="btn btn-sm btn-nexus-build" title="Show Manifest" data-url="${escAttr(r.raven_url)}" onclick="openReloadInCarrierLoad(this.dataset.url)">Manifest</button>`
+        : "";
+      const ownBtns = r.own && rid ? `
+        ${!side ? `<button type="button" class="btn btn-sm" onclick="openGalteaReloadModal('update_reload','${escAttr(r.callsign || "")}','${escAttr(r.carrier_name || "")}','${escAttr(rid)}')">Update</button>` : ""}
+        <button type="button" class="btn btn-sm" style="color:#fca5a5;" onclick="cancelGalteaReload('${escAttr(rid)}', ${side ? "true" : "false"})">Cancel</button>` : "";
+      // Stacked rows: buttons beside the text squeeze it into a tall column.
+      return `
+        <div class="dispatch-opp-item" style="flex-direction:column;align-items:stretch;gap:3px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div style="font-size:12px;font-weight:700;min-width:0;color:${r.own ? "#86efac" : "var(--fg-primary)"};">${escAttr(label)}${age ? ` <span class="card-sub" style="font-weight:400;white-space:nowrap;">&#8226; ${escAttr(age)} old</span>` : ""}</div>
+            ${statusBadge}
+          </div>
+          ${loadAt ? `<div style="display:flex;align-items:center;gap:5px;"><span class="card-sub" style="min-width:0;">Load at: <span style="color:var(--text);">${escAttr(loadAt)}</span></span>${copyBtn}</div>` : ""}
+          <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
+            <div class="card-sub" style="flex:1 1 200px;min-width:0;">${sub}</div>
+            <div style="display:flex;gap:6px;margin-left:auto;">${showManifestBtn}${ownBtns}</div>
+          </div>
+        </div>`;
+    }).join("");
   }
 
   async function openReloadInCarrierLoad(ravenUrl) {
@@ -14535,6 +14602,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (document.getElementById("chime-modal")?.classList.contains("open")) closeChimeModal();
       document.querySelectorAll(".modal-backdrop.open").forEach(m => m.classList.remove("open"));
       if (typeof closeThemesMenu === "function") closeThemesMenu();
       const extraMenu = document.getElementById("extra-menu");
@@ -15696,12 +15764,15 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   const _gopWrongLoadWarned = new Set();
-  function warnGroupOpWrongLoad(cmdr, asn, loaded) {
+  function warnGroupOpWrongLoad(cmdr, asnId, loaded, assignedList) {
+    const wanted = new Set((assignedList || []).map(x => String(x.commodity).toLowerCase()));
+    // A smaller load of the right goods only changes the row; it is not worth a warning
+    if (!loaded.some(x => !wanted.has(String(x.commodity).toLowerCase()))) return;
     const names = loaded.map(x => x.commodity).join(", ");
-    const key = `${asn.id}:${names}`;
+    const key = `${asnId}:${names}`;
     if (_gopWrongLoadWarned.has(key)) return;
     _gopWrongLoadWarned.add(key);
-    const assigned = (asn.manifest || []).map(x => x.commodity).join(", ");
+    const assigned = (assignedList || []).map(x => x.commodity).join(", ");
     showAppToast(`${cmdr} loaded ${names}, but was assigned ${assigned}.`, "warn");
   }
 
@@ -15846,11 +15917,16 @@ HTML_UI = r"""<!DOCTYPE html>
             : `<span class="card-sub">&mdash;</span>`;
           const commLines = list => (list || []).map(it => `${escAttr(it.commodity)}: <strong>${Number(it.qty || 0).toLocaleString()} t</strong>`).join("<br/>");
           const loaded = a ? (groupOpState.load_changes || {})[a.id] : null;
-          if (loaded) warnGroupOpWrongLoad(r.cmdr, a, loaded);
+          // The server keeps the original in "assigned" once it has changed a load; until then
+          // the purchases seen by this app stand in for the real load.
+          const assigned = a ? (a.assigned && a.assigned.length ? a.assigned : a.manifest) : null;
+          const sig = list => (list || []).map(it => `${String(it.commodity).toLowerCase()}:${Number(it.qty || 0)}`).sort().join("|");
+          const realLoad = !a ? null : (loaded || (sig(assigned) !== sig(a.manifest) ? a.manifest : null));
+          if (realLoad) warnGroupOpWrongLoad(r.cmdr, a.id, realLoad, assigned);
           const commCell = !a
             ? `<span class="card-sub">No active manifest</span>`
-            : loaded
-              ? `<div style="color:#fcd34d;font-weight:700;">&#9888; Loaded instead:</div>${commLines(loaded)}<div class="card-sub" style="text-decoration:line-through;">${commLines(a.manifest)}</div>`
+            : realLoad
+              ? `<div style="color:#fcd34d;font-weight:700;">&#9888; Load changed:</div>${commLines(realLoad)}<div class="card-sub" style="text-decoration:line-through;">${commLines(assigned)}</div>`
               : commLines(a.manifest);
           const badgeCls = status === "IN_FLIGHT" ? "gop-badge-inflight" : (status === "CLAIMED" ? "gop-badge-claimed" : "inactive");
           const expMs = (a && a.expires_at) ? Date.parse(String(a.expires_at)) : 0;
@@ -15976,6 +16052,11 @@ class WebView2Api:
         self.manifest_status = "Ready."
         self._account_station = {}
         self._chime_fired = {}
+        # Each playing chime holds the event that was current when it started;
+        # _stop_chimes sets that one and swaps in a fresh one for later chimes.
+        self._chime_stop = threading.Event()
+        self._chime_threads = []
+        self._chime_lock = threading.Lock()
         self._file_offsets = {}
         self._stop_event = threading.Event()
         self._watcher_handles = []
@@ -17236,7 +17317,27 @@ class WebView2Api:
         except Exception as exc:
             logger.warning("Failed to save carrier_timers.json: %s", exc)
 
+    def _stop_chimes(self, reason, wait=0.0):
+        """Silence every chime that is playing. wait: seconds to let MCI threads close."""
+        with self._chime_lock:
+            stop, self._chime_stop = self._chime_stop, threading.Event()
+            threads = [t for t in self._chime_threads if t.is_alive()]
+            self._chime_threads = []
+        stop.set()
+        if winsound:
+            try:
+                winsound.PlaySound(None, 0)
+            except Exception as exc:
+                logger.warning("Failed to stop WAV chime: %s", exc)
+        logger.debug("Stopping chimes (%s), %d MCI chime(s) playing", reason, len(threads))
+        deadline = time.time() + wait
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.time()))
+
     def _play_chime(self, chime_type="jump_complete", override_path=None, override_volume=None):
+        if self._stop_event.is_set():
+            logger.debug("App is closing; skipping chime")
+            return
         if self.chime_settings.get("muted") and override_path is None:
             logger.debug("Chime muted; skipping playback")
             return
@@ -17275,7 +17376,9 @@ class WebView2Api:
                 except Exception as exc:
                     logger.warning("winsound.PlaySound failed: %s", exc)
             else:
-                def _play_mci(path):
+                def _play_mci(path, stop):
+                    # MCI devices belong to the thread that opened them, so this
+                    # thread polls the stop event and stops the sound itself.
                     alias = f"ed_chime_{threading.get_ident()}_{int(time.time() * 1000)}"
                     winmm = ctypes.windll.winmm
                     err = winmm.mciSendStringW(f'open "{path}" type mpegvideo alias {alias}', None, 0, None)
@@ -17290,15 +17393,29 @@ class WebView2Api:
                     try:
                         mci_vol = int(round(vol_pct * 10))
                         winmm.mciSendStringW(f"setaudio {alias} volume to {mci_vol}", None, 0, None)
-                        err = winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
+                        if stop.is_set():
+                            return
+                        err = winmm.mciSendStringW(f"play {alias}", None, 0, None)
                         if err != 0:
                             logger.warning("mciSendStringW play failed (code %d) for %s", err, path)
+                            return
+                        mode = ctypes.create_unicode_buffer(32)
+                        while not stop.wait(0.1):
+                            err = winmm.mciSendStringW(f"status {alias} mode", mode, len(mode), None)
+                            if err != 0 or mode.value == "stopped":
+                                return
+                        winmm.mciSendStringW(f"stop {alias}", None, 0, None)
+                        logger.debug("Stopped chime before it finished: %s", path)
                     finally:
                         winmm.mciSendStringW(f"close {alias}", None, 0, None)
 
                 try:
                     logger.debug("Playing audio chime via MCI: %s", sound_file)
-                    threading.Thread(target=_play_mci, args=(sound_file,), daemon=True).start()
+                    with self._chime_lock:
+                        thread = threading.Thread(target=_play_mci, args=(sound_file, self._chime_stop), daemon=True)
+                        self._chime_threads = [t for t in self._chime_threads if t.is_alive()]
+                        self._chime_threads.append(thread)
+                        thread.start()
                     return
                 except Exception as exc:
                     logger.warning("Failed to start MCI audio thread: %s", exc)
@@ -17842,6 +17959,14 @@ class WebView2Api:
                     if prev_sys and prev_sys.lower() != sys_name.lower():
                         if self._clear_carrier_body(cid):
                             cfg_changed = True
+                    target = (self.user_config.get("carrier_jump_targets") or {}).get(cid) or {}
+                    if (target.get("body") and target.get("body_id") == ev.get("BodyID")
+                            and str(target.get("system") or "").lower() == sys_name.lower()):
+                        if cid in self.carriers:
+                            self.carriers[cid]["body"] = target["body"]
+                        if self._remember_carrier_body(cid, target["body"]):
+                            logger.debug("CarrierLocation: %s is at %s (from its jump request)", cid, target["body"])
+                            cfg_changed = True
                     if ev_ts > 0 and self._remember_carrier_activity(cid, ev_ts):
                         cfg_changed = True
                 if cfg_changed:
@@ -17884,6 +18009,12 @@ class WebView2Api:
                         cur_dest_body = dest_body
                         if cur_sys and str(cur_sys).lower() != "unknown":
                             cfg_changed = self._remember_carrier_system(cid, cur_sys)
+                    if dest_body and ev.get("BodyID") is not None:
+                        target = {"system": dest_sys, "body": dest_body, "body_id": ev.get("BodyID")}
+                        targets = self.user_config.setdefault("carrier_jump_targets", {})
+                        if targets.get(cid) != target:
+                            targets[cid] = target
+                            cfg_changed = True
                     cool_ts = dep_ts + 290
                     existing.update({
                         "carrier_id": cid,
@@ -18367,7 +18498,13 @@ class WebView2Api:
     def get_settings(self):
         return dict(self.chime_settings)
 
+    def stop_chimes(self):
+        self._stop_chimes("stop requested")
+        return True
+
     def set_mute_chimes(self, muted):
+        if muted:
+            self._stop_chimes("muted")
         self.chime_settings["muted"] = bool(muted)
         self._save_chime_settings()
         return self.chime_settings["muted"]
@@ -19140,7 +19277,10 @@ class WebView2Api:
         res["has_api_key"] = True
         res["local_carriers"] = local_carriers
         if derive_landmarks is not None:
-            last_hub, last_500ly = derive_landmarks(self._get_bridge_chain())
+            hubs = res.get("hubs") if isinstance(res.get("hubs"), dict) else {}
+            active_hub = str(hubs.get("active") or "").strip()
+            last_hub, last_500ly = derive_landmarks(self._get_bridge_chain(), active_hub)
+            logger.debug("Bridge landmarks: active hub=%r last hub=%r 500 LY=%r", active_hub, last_hub, last_500ly)
             res["landmarks"] = {"last_hub": last_hub, "last_500ly": last_500ly}
         return res
 
@@ -19172,7 +19312,7 @@ class WebView2Api:
         unique_names = list(dict.fromkeys(names))[:25]
         def _lookup(sname):
             return sname, _fetch_ravencolonial_system_nickname(sname, rc_headers)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(unique_names))) as pool:
+        with ThreadPoolExecutor(max_workers=min(6, len(unique_names))) as pool:
             for sname, nick in pool.map(_lookup, unique_names):
                 nick_map[sname.lower()] = nick
         return {"ok": True, "nicknames": nick_map}
@@ -19466,7 +19606,7 @@ class WebView2Api:
                 except Exception as exc:
                     logger.debug("Planner active build fetch skipped for %s: %s", target, exc)
                     return target, None
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(active_to_fetch))) as pool:
+            with ThreadPoolExecutor(max_workers=min(6, len(active_to_fetch))) as pool:
                 for t_key, proj in pool.map(_fetch_act, active_to_fetch):
                     if proj:
                         active_map[t_key] = proj
@@ -21366,6 +21506,13 @@ class WebView2Api:
     def galtea_deployed_hub_job(self, callsign, idempotency_key=None):
         if getattr(self, "_galtea_client", None) is None:
             return {"ok": False, "error": "galtea_dispatch module not available"}
+        with self.lock:
+            for c in self.carriers.values():
+                if str(callsign or "").upper() in str(c.get("name") or "").upper():
+                    logger.debug(
+                        "Marking %s deployed: system=%s body=%s destination=%s dest_body=%s",
+                        callsign, c.get("system"), c.get("body"), c.get("destination"), c.get("dest_body"),
+                    )
         return self._galtea_client.deployed_hub_job(
             callsign=callsign,
             idempotency_key=idempotency_key,
@@ -24838,6 +24985,7 @@ def main():
     def _on_closing():
         try:
             api._stop_event.set()
+            api._stop_chimes("app closing", wait=0.5)
             if getattr(api, "_rc_sync_engine", None) is not None:
                 api._rc_sync_engine.stop()
             if getattr(api, "_group_op", None) is not None:

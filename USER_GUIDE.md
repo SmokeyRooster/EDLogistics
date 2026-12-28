@@ -49,7 +49,7 @@ Click the **`☰`** menu in the top-right bar and open **Setup** to configure yo
 4. **Ananke / Atlas API Key** *(optional)*:
    - Enter your personal Atlas API key (`Account` page on Atlas) to enable Ananke route planning, Ananke ingest, Online Heartbeat, and creating/administering Group Ops.
 5. **Chime Settings**:
-   - Customize or test the **Jump Complete** and **Ready for Next Jump** audio alerts (`.mp3` / `.wav`), or toggle **Mute**.
+   - Customize or test the **Jump Complete** and **Ready for Next Jump** audio alerts (`.mp3` / `.wav`), or toggle **Mute**. **Stop Sound** silences a long sound part-way through; closing the settings window, muting, or closing the app does too.
 6. **Community Data Sync (EDDN / EDSM / Ananke)** *(optional)*:
    - Toggle **Enable EDDN Uploads** (`commodity/3`, `journal/1`, `shipyard/2`, `outfitting/2`, `navroute/1`, etc.) with strict live-galaxy and schema validation. Leave OFF if you already run EDMC or EDDiscovery.
    - Toggle **Enable Ananke / Atlas Ingest** to stream live system, body, ring hotspot, station, market, and prospecting/exobiology/colonisation data to `ananke.projectgaltea.org` using your **Ananke API Key**.
@@ -104,8 +104,11 @@ Each compact carrier card displays:
 - **Add Reload** on a carrier in the Dispatch tab takes a pasted Raven Colonial build link and lists it in the Open Reload Queue for that carrier. If the carrier is linked to the build on Raven Colonial, progress is what is aboard it, and it shows **Loaded** when everything is. It is stored in this app only; **Remove** takes it off the list.
 - **Set Route**, **Route To Hub** and **Route** save the carrier's route in one click. The app takes the carrier's current system, adds the hubs and 500 LY points between it and the destination, and asks Ananke for any leg off the bridge or over 500 LY. The green banner shows the route with **Edit** and **Undo**. A popup only appears if the route could not be worked out.
 - **Fleet Finance** (Fleet Management) shows each owning commander's credits and carrier balances with a grand total. Figures are the latest your journals recorded, dated on each row. Squadron carriers appear only for the squadron leader, and ignored commanders are left out. **Set goals** gives each carrier a target balance (e.g. `1b` or `900m`); carriers below it show a **Transfer** button that copies the amount needed.
+- **Open Reload Queue** shows how many reloads are open, and **Side Reloads** have their own collapsible pane. Each row shows its age and where to load; your own carriers also show which system they are in.
+- **Bridge Route** lists the systems ahead until 15 without a carrier are shown, plus every system with a carrier deployed, named on the row. **Deploy** appears only on systems without one.
 
 ### Available Hub Jobs & Load Mission Planner
+- **Mark Deployed** on a hub job needs the market set and the carrier at (or with a jump requested to) the job's assigned body, not just the hub system. A yellow note shows when it is on the wrong body.
 - Click **Open Load Mission Planner** to auto-pack system builds across Fleet Carriers and Squadron Carriers using Raven Colonial colony costs, body matching, and **Max Build Gap** warnings.
 - Save/load plans, import/export CSVs, click **Create Loading Missions on Raven Colonial**, and use the **Active Missions** tab inside the planner to view, copy URLs for, or delete existing `fc_loading` missions.
 
@@ -125,7 +128,7 @@ Each compact carrier card displays:
    - Enter your **Op Code** (join or admin code) and **Discord Name**, then click **Connect / Sync Roster**. Group ops run on the GDR, so there is no server address to enter. **Copy Raven Link** beside the progress bar copies the build the op is using.
    - Select multibox CMDRs (auto-detected with `Loadout` cargo capacity), click **Claim Manifests (All Selected Ships)** or use per-row carrier overrides.
    - Live journals automatically fire **Pickup** (`MarketBuy` / `Cargo.json`), **Deliver** (`ColonisationContribution` with **Auto-Claim Next**), **Depot Reconcile** (`ColonisationConstructionDepot`), and **Died** auto-detection for **Emergency Drop / SOS**.
-   - If a commander buys something that is not on their assignment, a warning appears and their row shows what was actually loaded.
+   - If a commander buys something that is not on their assignment, a warning appears, the server is told what was actually loaded, and their row shows the changed load beside the original. A smaller load than assigned is corrected when they leave the carrier.
    - Several games on one Windows account are each credited to their own commander.
    - Totals refresh about every 5 seconds while the Group Op tab is showing (every 15 seconds otherwise).
    - Carrier stock can be up to 60,000 t per commodity.

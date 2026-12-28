@@ -50,11 +50,20 @@ def system_name(name, systems):
     return clean
 
 
-def derive_landmarks(systems):
-    """Return (last_hub, last_500ly): the furthest colonised hub, and any colonised 500 LY point past it."""
+def derive_landmarks(systems, active_hub=""):
+    """Return (last_hub, last_500ly).
+
+    last_hub is where free carriers go to reload: the furthest colonised hub
+    short of the active one, which is still being built and is colonised too.
+    Without a usable active hub it is the furthest colonised hub. last_500ly is
+    any colonised 500 LY point past last_hub.
+    """
     done = sorted(_index(systems).values(), key=_position)
     done = [s for s in done if s.get("colonised")]
     hubs = [s for s in done if s.get("hub")]
+    active = _index(systems).get(system_name(active_hub, systems).lower())
+    if active:
+        hubs = [s for s in hubs if _position(s) < _position(active)] or hubs
     if not hubs:
         return "", ""
     hub = hubs[-1]

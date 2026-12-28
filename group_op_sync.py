@@ -158,6 +158,9 @@ class GroupOpSyncEngine:
         self._pending_death_alerts: List[Dict[str, Any]] = []
         # assignment id -> {commodity key: {"commodity", "qty"}} actually bought for that assignment
         self._bought: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # Loads watched from the start in this run; after a restart earlier purchases are unknown
+        self._watched_loads: set[str] = set()
+        self._corrected_loads: set[str] = set()  # the server has been told a load differs
 
         self._poll_stop = threading.Event()
         self._poll_wake = threading.Event()  # set to read status at once (own change, or tab opened)
@@ -573,24 +576,27 @@ class GroupOpSyncEngine:
                 changes[aid] = [dict(v) for v in bought.values()]
         return changes
 
-    def _track_purchase(self, cmdr: str, ev: Dict[str, Any]) -> None:
+    def _track_purchase(self, cmdr: str, ev: Dict[str, Any]) -> str:
         """Record what was really bought for this commander's active assignment."""
         asn = self._find_my_assignment(cmdr, statuses=("CLAIMED", "IN_FLIGHT"))
         aid = str((asn or {}).get("id") or "").strip()
         if not aid:
-            return
+            return ""
         key = _norm_comm(ev.get("Type") or ev.get("Type_Localised"))
         try:
             qty = int(ev.get("Count") or 0)
             ev_mid = int(ev.get("MarketID") or 0)
         except (TypeError, ValueError):
-            return
+            return ""
         if not key or qty <= 0:
-            return
+            return ""
         manifest = {_norm_comm(m.get("commodity")) for m in (asn.get("manifest") or []) if isinstance(m, dict)}
         assigned_mid = self._get_carrier_market_id(str(asn.get("callsign") or ""))
-        if key not in manifest and not (assigned_mid and ev_mid == assigned_mid):
-            return
+        # Only goods from the assigned carrier belong to the load (manifest goods if its market is unknown)
+        if (assigned_mid and ev_mid != assigned_mid) or (not assigned_mid and key not in manifest):
+            return ""
+        if str(asn.get("status") or "").upper() == "CLAIMED":
+            self._watched_loads.add(aid)
         name = str(ev.get("Type_Localised") or ev.get("Type") or "").strip()
         if name.islower():
             name = name.title()
@@ -604,6 +610,48 @@ class GroupOpSyncEngine:
         else:
             logger.debug("GroupOp %s bought %d t of %r for assignment %s", cmdr, qty, name, aid)
         self._emit_state_update()
+        return aid
+
+    def _op_commodity_name(self, key: str, asn: Dict[str, Any], fallback: str) -> str:
+        """The server's own spelling of a commodity, where the op already names it."""
+        with self.lock:
+            needs = list(self.last_status.get("build_needs") or [])
+        for row in list(asn.get("assigned") or []) + list(asn.get("manifest") or []) + needs:
+            if isinstance(row, dict) and _norm_comm(row.get("commodity")) == key:
+                return str(row.get("commodity"))
+        return fallback
+
+    def _send_load(self, cmdr: str, assignment_id: str, final: bool = False) -> None:
+        """Tell the server the real load when it differs from the assignment.
+
+        A wrong commodity or too much is sent at once. A smaller load may just be a hauler still
+        buying, so it is sent when they leave the carrier (final).
+        """
+        aid = str(assignment_id or "")
+        asn = self._find_my_assignment(cmdr, statuses=("CLAIMED", "IN_FLIGHT"))
+        if not asn or str(asn.get("id") or "") != aid or aid not in self._watched_loads:
+            return
+
+        def totals(rows):
+            out: Dict[str, int] = {}
+            for row in rows or []:
+                if isinstance(row, dict):
+                    key = _norm_comm(row.get("commodity"))
+                    out[key] = out.get(key, 0) + int(row.get("qty") or 0)
+            return out
+
+        with self.lock:
+            bought = {k: dict(v) for k, v in (self._bought.get(aid) or {}).items()}
+        load = {k: v["qty"] for k, v in bought.items()}
+        if not load or load == totals(asn.get("manifest")):
+            return
+        assigned = totals(asn.get("assigned") or asn.get("manifest"))
+        wrong = any(qty > assigned.get(key, 0) for key, qty in load.items())
+        if not (final or wrong or aid in self._corrected_loads):
+            return
+        items = [{"commodity": self._op_commodity_name(k, asn, v["commodity"]), "qty": v["qty"]}
+                 for k, v in bought.items()]
+        self.pickup_assignment(cmdr, aid, items)
 
     def pop_death_alerts(self) -> List[Dict[str, Any]]:
         with self.lock:
@@ -820,19 +868,29 @@ class GroupOpSyncEngine:
             self._emit_state_update()
         return res
 
-    def pickup_assignment(self, cmdr: str, assignment_id: str) -> Dict[str, Any]:
+    def pickup_assignment(
+        self, cmdr: str, assignment_id: str, items: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
         c_name = str(cmdr or "").strip()
         aid = str(assignment_id or "").strip()
         if not c_name or not aid:
             return {"ok": False, "error": "cmdr and assignment_id are required."}
-        logger.info("GroupOp pickup: cmdr=%r assignment=%s", c_name, aid)
-        res = self._do_post({
-            "action": "pickup",
-            "cmdr": c_name,
-            "assignment_id": aid,
-        })
+        logger.info("GroupOp pickup: cmdr=%r assignment=%s items=%s", c_name, aid,
+                    ", ".join(f"{i['commodity']} {i['qty']}" for i in items) if items else "as assigned")
+        body: Dict[str, Any] = {"action": "pickup", "cmdr": c_name, "assignment_id": aid}
+        if items:
+            body["items"] = items
+        self._watched_loads.add(aid)
+        res = self._do_post(body)
         if res.get("ok"):
             self._update_local_assignment_status(aid, "IN_FLIGHT")
+            if items:
+                self._corrected_loads.add(aid)
+                logger.info("GroupOp pickup load accepted: assignment=%s changed=%s", aid, res.get("changed"))
+                if isinstance(res.get("assignment"), dict):
+                    self._merge_local_assignments([res["assignment"]])
+        elif items:
+            logger.warning("GroupOp pickup load refused for %s: %s", aid, res.get("error"))
         return res
 
     def deliver_assignment(
@@ -1463,8 +1521,23 @@ class GroupOpSyncEngine:
         if not is_conn or not cmdr:
             return
 
+        if ev_name == "Undocked":
+            asn = self._find_my_assignment(cmdr, statuses=("CLAIMED", "IN_FLIGHT"))
+            if asn:
+                docked_mid, _ = self.cmdr_docked_market.get(cmdr, (None, ""))
+                try:
+                    left_mid = int(ev.get("MarketID") or 0) or docked_mid
+                except (TypeError, ValueError):
+                    left_mid = docked_mid
+                assigned_mid = self._get_carrier_market_id(str(asn.get("callsign") or ""))
+                if not (assigned_mid and left_mid and assigned_mid != left_mid):
+                    self._send_load(cmdr, str(asn.get("id") or ""), final=True)
+            return
+
         if ev_name == "MarketBuy":
-            self._track_purchase(cmdr, ev)
+            tracked = self._track_purchase(cmdr, ev)
+            if tracked:
+                self._send_load(cmdr, tracked)
             asn = self._find_my_assignment(cmdr, statuses=("CLAIMED",))
             if not asn:
                 return
