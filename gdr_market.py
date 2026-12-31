@@ -185,8 +185,6 @@ class GdrMarket:
             rec = chosen.get(mid)
             if rec is None:
                 rec = chosen[mid] = {**entry, "commodities": {}}
-                if away:
-                    rec["name"] = f"{entry['name']} ({entry.get('system') or '?'})"
             rec["commodities"][ckey] = {"stock": stock, "buy_price": price}
             if away:
                 view = outside.setdefault(mid, {**rec, "offers": []})

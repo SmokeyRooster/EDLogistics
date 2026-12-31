@@ -86,6 +86,8 @@ Each compact carrier card displays:
 - Click **Tritium Config** in the top bar to customize tonnage thresholds and colors.
 - Click **Set Route** on a carrier card to plan a route with the built-in **Ananke** route planner, manage **Frequent Route Systems**, **Flip Route**, **Clear Route**, or import from `NavRoute.json` / a route URL.
 - Use `◀` and `▶` on the carrier card to step through hops, or **Clear Route** beside `◀` / `▶`. Routes persist across restarts.
+- A route plotted in the **Atlas carrier plotter** shows on the carrier's card when it has no route set here: next system, departure time once requested, jumps and tritium left, and all stops. **Copy next system after each jump** is off until you tick it. It needs your GDR API key, and Atlas follows the carrier by the journal lines GDN Uplink sends.
+- On the Galtean Dispatch **bridge route**, the **Deployed** badge is green for your carriers and gray for other commanders' carriers. A system where you have marked a carrier deployed is highlighted yellow, with a note, until your journals show the carrier there or a jump there requested. Unless the system is marked **Star Primary**, the carrier or its requested jump must also be at a body other than the primary star.
 - Use **`☰ → Clear Complete`** to clear idle carriers and carriers at the end of their routes while preserving active routes.
 
 ---
@@ -105,6 +107,7 @@ Each compact carrier card displays:
 - **Set Route**, **Route To Hub** and **Route** save the carrier's route in one click. The app takes the carrier's current system, adds the hubs and 500 LY points between it and the destination, and asks Ananke for any leg off the bridge or over 500 LY. The green banner shows the route with **Edit** and **Undo**. A popup only appears if the route could not be worked out.
 - **Fleet Finance** (Fleet Management) shows each owning commander's credits and carrier balances with a grand total. Figures are the latest your journals recorded, dated on each row. Squadron carriers appear only for the squadron leader, and ignored commanders are left out. **Set goals** gives each carrier a target balance (e.g. `1b` or `900m`); carriers below it show a **Transfer** button that copies the amount needed.
 - **Open Reload Queue** shows how many reloads are open, and **Side Reloads** have their own collapsible pane. Each row shows its age and where to load; your own carriers also show which system they are in.
+- Manifests choose where to buy from the system your **default build commanders** are in, so an alt logging in elsewhere does not change the stations.
 - **Bridge Route** lists the systems ahead until 15 without a carrier are shown, plus every system with a carrier deployed, named on the row. **Deploy** appears only on systems without one.
 
 ### Available Hub Jobs & Load Mission Planner

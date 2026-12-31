@@ -63,6 +63,11 @@ except ImportError:
     FleetFinance = None  # type: ignore[assignment]
 
 try:
+    from carrier_route import CarrierRouteWatcher
+except ImportError:
+    CarrierRouteWatcher = None  # type: ignore[assignment,misc]
+
+try:
     from route_planner import derive_landmarks, plan_route, system_name
 except ImportError:
     derive_landmarks = plan_route = system_name = None  # type: ignore[assignment]
@@ -134,7 +139,7 @@ except ImportError:
     webview = None
 
 APP_TITLE = "EDLogistics (WebView2)"
-APP_VERSION = "2.5.9"
+APP_VERSION = "2.6.0"
 RAVEN_COLONIAL_API_BASE = "https://ravencolonial.net"
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -2859,6 +2864,11 @@ HTML_UI = r"""<!DOCTYPE html>
     border-left: 3px solid var(--accent);
     background: color-mix(in srgb, var(--accent) 7%, var(--bg-card));
   }
+  .dispatch-opp-item.bridge-not-in-position {
+    border-color: rgba(250, 204, 21, 0.8);
+    background: rgba(234, 179, 8, 0.14);
+  }
+  .dispatch-badge.other-cmdr { color: #cbd5e1; border-color: rgba(148, 163, 184, 0.5); background: rgba(148, 163, 184, 0.16); }
   .dispatch-badge.star-primary {
     color: var(--accent);
     border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
@@ -5704,18 +5714,21 @@ HTML_UI = r"""<!DOCTYPE html>
     const srcEl = document.getElementById("nav-neu-src");
     const dstEl = document.getElementById("nav-neu-dst");
     const route = (navState && navState.neutron && Array.isArray(navState.neutron.route)) ? navState.neutron.route : [];
-    let src = String((srcEl && srcEl.value) || "").trim();
-    let dst = String((dstEl && dstEl.value) || "").trim();
-    if ((!src || !dst) && route.length >= 2) {
-      if (!src) src = String((route[0] && route[0].system) || "").trim();
-      if (!dst) dst = String((route[route.length - 1] && route[route.length - 1].system) || "").trim();
+    // The plotted route says where "back" is; the source box follows the current
+    // system and the destination box is empty after a restart. No route: swap the boxes.
+    const end = i => String((route[i] && route[i].system) || "").trim();
+    let from = route.length >= 2 ? end(route.length - 1) : "";
+    let to = route.length >= 2 ? end(0) : "";
+    if (!from || !to) {
+      from = String((dstEl && dstEl.value) || "").trim();
+      to = String((srcEl && srcEl.value) || "").trim();
     }
-    if (!src || !dst) {
-      showAppToast("Enter both source and destination systems to reverse and re-plot.", "warn");
+    if (!from || !to) {
+      showAppToast("Plot a route first, or enter both systems, to reverse it.", "warn");
       return;
     }
-    if (srcEl) srcEl.value = dst;
-    if (dstEl) dstEl.value = src;
+    if (srcEl) srcEl.value = from;
+    if (dstEl) dstEl.value = to;
     _navNeuSrcUserEdited = true;
     await navPlotNeutronAnanke();
   }
@@ -5870,6 +5883,7 @@ HTML_UI = r"""<!DOCTYPE html>
             ${cargoRowHtml}
           </div>
           ${routeHtml}
+          ${atlasRouteHtml(c.carrier_id, route.length > 0 && !isRouteComplete, now)}
         </div>`;
     }).join("");
     if (!force && newHtml === lastCardsHtml) return;
@@ -8232,8 +8246,75 @@ HTML_UI = r"""<!DOCTYPE html>
     }
   }
 
+  let atlasRoutes = {};
+  let atlasAutoCopy = false;
+  let _atlasCopiedSeq = null;
+  const _atlasOpen = new Set();
+
+  // Atlas is only asked while the dashboard is on screen.
+  async function refreshAtlasRoutes() {
+    const api = window.pywebview && window.pywebview.api;
+    if (!api || !api.get_atlas_routes || fleetMode !== "dashboard" || document.hidden) return;
+    try {
+      const res = await api.get_atlas_routes();
+      atlasRoutes = (res && res.routes) || {};
+      atlasAutoCopy = !!(res && res.auto_copy);
+      const copied = (res && res.copied) || { seq: 0 };
+      if (_atlasCopiedSeq !== null && copied.seq > _atlasCopiedSeq) {
+        showAppToast(`Copied next system: ${copied.system}`);
+      }
+      _atlasCopiedSeq = copied.seq || 0;
+    } catch (e) {
+      console.warn("Atlas routes:", e);
+    }
+  }
+
+  function toggleAtlasStops(marketId, open) {
+    if (open) _atlasOpen.add(String(marketId));
+    else _atlasOpen.delete(String(marketId));
+  }
+
+  async function setAtlasAutoCopy(enabled) {
+    atlasAutoCopy = !!enabled;
+    await window.pywebview.api.set_atlas_route_auto_copy(atlasAutoCopy);
+    renderCards(true);
+  }
+
+  // The route plotted in Atlas, unless this carrier has a route of its own here.
+  function atlasRouteHtml(carrierId, hasOwnRoute, now) {
+    const a = atlasRoutes[String(carrierId)];
+    if (!a || hasOwnRoute) return "";
+    const has = v => v !== null && v !== undefined && v !== "";
+    const num = v => Math.round(Number(v)).toLocaleString();
+    const next = a.arrived ? "Route complete" : (a.next_system ? `Next: ${a.next_system}` : "");
+    const head = `<div class="card-row" style="justify-content:flex-start;gap:6px;flex-wrap:wrap;">
+        <span class="card-sub" style="color:#c4b5fd;font-weight:700;font-size:13px;">Atlas route${next ? " &middot; " + escAttr(next) : ""}</span>
+        ${a.next_system && !a.arrived ? `<button type="button" class="btn btn-sm" style="padding:1px 5px;" title="Copy ${escAttr(a.next_system)}" data-copy="${escAttr(a.next_system)}" onclick="copyText(this.dataset.copy, this)">&#10697;</button>` : ""}
+      </div>`;
+    const bits = [];
+    if (a.off) bits.push(`<span style="color:#fbbf24;">Off the route</span>`);
+    if (a.departs_ts) {
+      const mins = Math.ceil((Number(a.departs_ts) - now) / 60);
+      bits.push(`Leaves at ${escAttr(a.departs_utc)} UTC${mins > 0 ? `, in ${mins} min` : (a.unconfirmed ? ", arrival not confirmed yet" : "")}`);
+    }
+    if (has(a.left_jumps)) bits.push(`${num(a.left_jumps)} jump${Number(a.left_jumps) === 1 ? "" : "s"} left${has(a.left_ly) ? ` (${num(a.left_ly)} ly)` : ""}`);
+    const fuel = [];
+    if (has(a.tritium_needed)) fuel.push(`need ${num(a.tritium_needed)} t`);
+    if (has(a.tritium_tank)) fuel.push(`tank ${num(a.tritium_tank)} t`);
+    if (a.tritium_enough === false && has(a.tritium_short)) fuel.push(`short ${num(a.tritium_short)} t`);
+    if (fuel.length) bits.push(`<span${a.tritium_enough === false ? ' style="color:#fbbf24;font-weight:600;"' : ""}>Tritium: ${fuel.join(", ")}</span>`);
+    const stops = (a.stops || []).map((s, i) => `<div style="opacity:${s.status === "done" || s.status === "skipped" ? "0.55" : "1"};">${s.status === "done" ? "&#10003;" : (s.status === "here" ? "&#9654;" : "&middot;")} ${i}. ${escAttr(s.system)}</div>`).join("");
+    return `${head}
+      ${bits.length ? `<div class="card-row" style="justify-content:flex-start;gap:4px 14px;flex-wrap:wrap;"><span class="card-sub">${bits.join(" &nbsp;|&nbsp; ")}</span></div>` : ""}
+      <div class="card-row" style="justify-content:flex-start;gap:14px;flex-wrap:wrap;align-items:flex-start;">
+        ${stops ? `<details class="card-sub" ${_atlasOpen.has(String(carrierId)) ? "open" : ""} ontoggle="toggleAtlasStops('${escAttr(String(carrierId))}', this.open)"><summary style="cursor:pointer;">All stops</summary>${stops}</details>` : ""}
+        <label class="card-sub" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" ${atlasAutoCopy ? "checked" : ""} onchange="setAtlasAutoCopy(this.checked)"> Copy next system after each jump</label>
+      </div>`;
+  }
+
     let _lastDispatchCarriersSig = "";
   async function refreshCarriers() {
+    await refreshAtlasRoutes();
     if (window.pywebview && window.pywebview.api) {
       const seq = carriersMutationSeq;
       const fresh = await window.pywebview.api.get_carriers();
@@ -10315,11 +10396,15 @@ HTML_UI = r"""<!DOCTYPE html>
   let _hubJobMarketJobs = [];
   let _hubJobMarketSig = "";
   let _hubJobMarketBusy = false;
+  let _hubJobMarketRetry = null;
 
   function _renderHubMarketBadge(callsign) {
     const cs = String(callsign || "").trim().toUpperCase();
     const st = cs ? _hubJobMarketStatus[cs] : null;
     if (!st) return "";
+    if (st.unchecked) {
+      return `<span style="color:#fde047;font-size:11px;font-weight:600;margin-left:8px;white-space:nowrap;" title="Raven Colonial did not answer, so the market could not be compared with the build. Trying again shortly.">Market not checked</span>`;
+    }
     if (st.market_set) {
       const okTip = st.source === "sell_orders"
         ? `Carrier market has ${Number(st.total || 0)} sell order(s) set`
@@ -10343,6 +10428,28 @@ HTML_UI = r"""<!DOCTYPE html>
     return m ? m[1] : clean;
   }
 
+  // One line for each of your carriers that is marked deployed here but is not in position.
+  // A requested jump counts as being there. Unless the system is Star Primary, that means a
+  // body other than the primary star. Positions come from the journals: Galtean Dispatch
+  // records the deployment system as soon as Deploy is pressed, so it proves nothing.
+  function _bridgeNotInPosition(sysName, starPrimary, deployed) {
+    const system = _plainSystemName(sysName);
+    const same = name => _plainSystemName(name).toLowerCase() === system.toLowerCase();
+    return (deployed || []).map(c => {
+      const jumping = !!c.pendingDest;
+      let why = "";
+      if (!same(jumping ? c.pendingDest : c.journalSys)) {
+        if (jumping && same(c.journalSys)) why = `it is jumping to ${c.pendingDest}`;
+        else why = c.journalSys ? `it is in ${c.journalSys}` : "its location is unknown";
+      } else if (!starPrimary) {
+        const body = formatShortBodyJs(system, jumping ? c.pendingBody : c.body);
+        if (!body) why = "its body in the system is unknown";
+        else if (body === "Primary" || body === "A") why = jumping ? "the jump here is to the primary star" : "it is at the primary star";
+      }
+      return why ? `${c.name} is not in position yet: ${why}.` : "";
+    }).filter(Boolean);
+  }
+
   // Bridge rows in route order: every system until `limit` without a carrier are
   // listed. Past that: systems with a carrier, 500 LY points short of the next
   // hub, and the next hub.
@@ -10354,6 +10461,20 @@ HTML_UI = r"""<!DOCTYPE html>
       if (i === nextHubIdx) return true;
       return it.is500ly && !it.isCompleted && (nextHubIdx < 0 || i < nextHubIdx);
     });
+  }
+
+  // The "Deployed" badges on a bridge row: green for your carriers, gray for everyone else's.
+  function _bridgeDeployedBadges(carriers, isDeployed, deployedBy) {
+    if (!isDeployed) return "";
+    const list = carriers || [];
+    const badge = (own, group) => {
+      const names = group.map(c => c.name).join(", ");
+      const title = [own ? "" : "Not one of your carriers", deployedBy ? `CMDR ${deployedBy}` : ""].filter(Boolean).join(" | ");
+      return `<span class="dispatch-badge ${own ? "free" : "other-cmdr"}" style="font-size:10px;padding:1px 5px;"${title ? ` title="${escAttr(title)}"` : ""}>Deployed${names ? `: ${escAttr(names)}` : ""}</span>`;
+    };
+    const mine = list.filter(c => c.own);
+    const others = list.filter(c => !c.own);
+    return (mine.length ? badge(true, mine) : "") + (others.length || !mine.length ? badge(false, others) : "");
   }
 
   // Whether a carrier counts as at its hub job: in the hub system and at one of
@@ -10380,6 +10501,10 @@ HTML_UI = r"""<!DOCTYPE html>
         const nextJson = JSON.stringify(res.statuses);
         const prevJson = JSON.stringify(_hubJobMarketStatus);
         _hubJobMarketStatus = res.statuses;
+        clearTimeout(_hubJobMarketRetry);
+        if (Object.values(res.statuses).some(st => st && st.unchecked)) {
+          _hubJobMarketRetry = setTimeout(() => refreshHubJobMarketStatus(false), 60000);
+        }
         if (nextJson !== prevJson && typeof renderDispatch === "function") {
           renderDispatch();
         }
@@ -12393,6 +12518,7 @@ HTML_UI = r"""<!DOCTYPE html>
           let statusBadge = "";
           let ownActionBtns = "";
           let routeSetTag = "";
+          let deployNote = "";
           if (j.released_at) {
             statusBadge = `<span class="dispatch-badge inactive">Released</span>`;
           } else if (j.claimed) {
@@ -12457,7 +12583,8 @@ HTML_UI = r"""<!DOCTYPE html>
                       : `Mark deployed at ${wantPlace}${check.jumping ? " (jump requested)" : ""}`);
                 ownActionBtns += `<button type="button" class="btn btn-sm ${canMarkDeployed ? "btn-nexus-build" : "btn-mark-deployed-disabled"}" ${canMarkDeployed ? "" : "disabled"} title="${escAttr(markTitle)}" onclick="runGalteaHubCarrierAction('deployed','${escAttr(cCallsign)}')">Mark Deployed</button>`;
                 if (check.inSystem && !check.onBody) {
-                  ownActionBtns += `<span style="color:#fde047;font-size:11px;font-weight:600;white-space:nowrap;">${check.jumping ? "Jumping to" : "At"} ${escAttr(check.body ? `body ${check.body}` : "an unknown body")}, job needs ${escAttr(wantBody)}</span>`;
+                  const atBody = !check.body ? "an unknown body" : (check.body === "Primary" ? "the primary star" : `body ${check.body}`);
+                  deployNote = `${check.jumping ? "Jumping to" : "At"} ${atBody}, job needs body ${wantBody}`;
                 }
               } else {
                 ownActionBtns += `<button type="button" class="btn btn-sm btn-undeploy" onclick="confirmUndeployHubCarrier('${escAttr(cCallsign)}','${escAttr(cName)}')">Undeploy</button>`;
@@ -12476,14 +12603,15 @@ HTML_UI = r"""<!DOCTYPE html>
               <div style="display:flex;align-items:center;flex-wrap:wrap;min-width:0;font-size:12px;font-weight:700;color:${isOwnNeedsReload ? "#fdba74" : (isOwnJob ? "#7dd3fc" : "var(--fg-primary)")};">
                 <span>${titleHtml}</span>${routeSetTag}${marketBadgeHtml}
               </div>
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;">
-                <div class="card-sub" style="min-width:0;">${subHtml}</div>
-                <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 8px;min-width:0;">
+                <div class="card-sub" style="flex:1 1 160px;min-width:0;">${subHtml}</div>
+                <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto;">
                   ${copyBtn}
                   ${ownActionBtns}
                   ${statusBadge}
                 </div>
               </div>
+              ${deployNote ? `<div style="color:#fde047;font-size:11px;font-weight:600;text-align:right;">${escAttr(deployNote)}</div>` : ""}
             </div>`;
         }).join("");
       }
@@ -12520,6 +12648,7 @@ HTML_UI = r"""<!DOCTYPE html>
       }
       const carrierNameByCs = new Map();
       const deployedBySys = new Map();
+      const ownByCs = new Map();
       const userPresentSysSet = new Set();
       for (const m of _getMergedDispatchCarriers()) {
         if (m.callsign && m.name) {
@@ -12542,6 +12671,22 @@ HTML_UI = r"""<!DOCTYPE html>
         if (isOwnCarrier && isActiveJump) {
           userPresentSysSet.add(destSysClean.toLowerCase());
         }
+        const known = v => (v && String(v).toLowerCase() !== "unknown") ? String(v).trim() : "";
+        // A requested jump stays on the carrier until its arrival is recorded.
+        const pending = depTs ? known(destSysClean) : "";
+        const position = {
+          journalSys: known(lc && lc.system) || known(m.local && m.local.system),
+          body: (lc && lc.body) || (m.local && m.local.body) || "",
+          pendingDest: pending,
+          pendingBody: pending ? ((lc && lc.dest_body) || (m.local && m.local.dest_body) || "") : "",
+        };
+        if (isOwnCarrier && m.callsign) {
+          ownByCs.set(String(m.callsign).trim().toUpperCase(), {
+            callsign: m.callsign,
+            name: m.name || m.callsign,
+            ...position,
+          });
+        }
         const bSys = String((m.portal && m.portal.bridge_system) || "").trim();
         if (bSys) {
           const k = bSys.toLowerCase();
@@ -12551,6 +12696,7 @@ HTML_UI = r"""<!DOCTYPE html>
             name: m.name || m.callsign || "Carrier",
             own: isOwnCarrier,
             curSys: curSysClean,
+            ...position,
             jumpDest: isActiveJump ? destSysClean : "",
           });
           deployedBySys.set(k, arr);
@@ -12592,21 +12738,19 @@ HTML_UI = r"""<!DOCTYPE html>
           hubNamesSet.has(sLower)
         );
         const isStarPrimary = /star\s*primary/i.test(notesStr);
-        const fleetNames = fleetDeployed.map(fc => fc.name || fc.callsign).filter(Boolean);
-        let rsLabel = String(rsDeployed || "").trim();
-        if (rsLabel && !fleetNames.length) {
-          rsLabel = rsLabel.split(",").map(part => {
-            const p = part.trim();
-            return carrierNameByCs.get(p.toUpperCase()) || p;
-          }).join(", ");
-        }
         const rsCs = String(sObj.callsign || "").trim().toUpperCase();
         const rsName = String(sObj.carrier_name || "").trim() || carrierNameByCs.get(rsCs) || rsCs;
         const inFleet = fleetDeployed.some(fc => String(fc.callsign || "").trim().toUpperCase() === rsCs);
-        const deployedNames = (rsName && !inFleet) ? fleetNames.concat(rsName) : fleetNames;
-        const deployedLabel = deployedNames.length ? deployedNames.join(", ") : rsLabel;
+        const deployedList = fleetDeployed.map(fc => ({ name: fc.name || fc.callsign, own: fc.own })).filter(c => c.name);
+        if (rsName && !inFleet) deployedList.push({ name: rsName, own: ownByCs.has(rsCs) });
+        if (!deployedList.length) {
+          for (const part of String(rsDeployed || "").split(",").map(p => p.trim()).filter(Boolean)) {
+            const cs = part.toUpperCase();
+            deployedList.push({ name: carrierNameByCs.get(cs) || part, own: ownByCs.has(cs) });
+          }
+        }
         const deployedBy = String(sObj.cmdr_name || "").trim();
-        return { deployedBy, sObj, sName, sLower, notesStr, isDeployed, isCompleted, is500ly, isHub, isStarPrimary, deployedLabel, userDeployedCarriers, idx };
+        return { deployedBy, sObj, sName, sLower, notesStr, isDeployed, isCompleted, is500ly, isHub, isStarPrimary, deployedList, userDeployedCarriers, idx };
       });
 
       const userLastHub = String((dispatchState.landmarks || {}).last_hub || "").trim();
@@ -12641,7 +12785,7 @@ HTML_UI = r"""<!DOCTYPE html>
             is500ly: false,
             isHub: true,
             isStarPrimary: false,
-            deployedLabel: lhFleet.map(fc => fc.name || fc.callsign).filter(Boolean).join(", "),
+            deployedList: lhFleet.map(fc => ({ name: fc.name || fc.callsign, own: fc.own })),
             userDeployedCarriers: lhFleet.filter(fc => fc.own),
             idx: -1,
             _isTopHub: true,
@@ -12701,7 +12845,7 @@ HTML_UI = r"""<!DOCTYPE html>
               is500ly: true,
               isHub: false,
               isStarPrimary: false,
-              deployedLabel: (deployedBySys.get(user500lyLower) || []).map(fc => fc.name || fc.callsign).filter(Boolean).join(", "),
+              deployedList: (deployedBySys.get(user500lyLower) || []).map(fc => ({ name: fc.name || fc.callsign, own: fc.own })),
               userDeployedCarriers: (deployedBySys.get(user500lyLower) || []).filter(fc => fc.own),
               idx: -0.5,
             };
@@ -12736,7 +12880,7 @@ HTML_UI = r"""<!DOCTYPE html>
         bridgeEl.innerHTML = `<div class="empty">No bridge systems available to deploy.</div>`;
       } else {
         bridgeEl.innerHTML = displayItems.map(it => {
-          const { sObj, sName, sLower, notesStr, isDeployed, is500ly, isStarPrimary, deployedLabel, deployedBy, userDeployedCarriers, _isTopHub, _isNextHub } = it;
+          const { sObj, sName, sLower, notesStr, isDeployed, is500ly, isStarPrimary, deployedList, deployedBy, userDeployedCarriers, _isTopHub, _isNextHub } = it;
           const nick = String(_bridgeSysNicknames[sLower] || "").trim();
           const titleHtml = nick && nick.toLowerCase() !== sLower
             ? `${escAttr(nick)} <span class="card-sub" style="font-weight:400;">(${escAttr(sName)})</span>`
@@ -12765,7 +12909,7 @@ HTML_UI = r"""<!DOCTYPE html>
             _isNextHub ? `<span class="dispatch-badge" style="font-size:10px;padding:1px 5px;color:#7dd3fc;border-color:rgba(125,211,252,0.45);background:rgba(56,189,248,0.12);">Next Hub</span>` : "",
             is500ly ? `<span class="dispatch-badge" style="font-size:10px;padding:1px 5px;color:#38bdf8;border-color:rgba(56,189,248,0.45);">500LY</span>` : "",
             isStarPrimary ? `<span class="dispatch-badge star-primary" style="font-size:10px;padding:1px 5px;">&#9733; Star Primary</span>` : "",
-            isDeployed ? `<span class="dispatch-badge free" style="font-size:10px;padding:1px 5px;"${deployedBy ? ` title="CMDR ${escAttr(deployedBy)}"` : ""}>Deployed${deployedLabel ? `: ${escAttr(deployedLabel)}` : ""}</span>` : "",
+            _bridgeDeployedBadges(deployedList, isDeployed, deployedBy),
             enRouteLabel ? `<span class="dispatch-badge local" style="font-size:10px;padding:1px 5px;">En Route: ${escAttr(enRouteLabel)}</span>` : "",
           ].filter(Boolean).join("");
           const activeBuildEntry = (it._isNextClaim || it.idx === 0) ? (_bridgeActiveBuilds[sLower] || null) : null;
@@ -12815,14 +12959,21 @@ HTML_UI = r"""<!DOCTYPE html>
           const deployBtnHtml = hideDeployBtn
             ? ""
             : `<button type="button" class="btn btn-sm btn-nexus-build" onclick="openGalteaBridgeDeployModal('','${escAttr(sName)}')">Deploy</button>`;
+          // The bridge row can name one of your carriers before the fleet list does.
+          const marked = userDeployedCarriers.slice();
+          const rowCs = String(sObj.callsign || "").trim().toUpperCase();
+          if (ownByCs.has(rowCs) && !deployedCsSet.has(rowCs)) marked.push(ownByCs.get(rowCs));
+          const waiting = it.isCompleted ? [] : _bridgeNotInPosition(sName, isStarPrimary, marked);
+          const waitingHtml = waiting.map(t => `<div style="color:#fde047;font-size:11px;font-weight:600;">&#9888; ${escAttr(t)}</div>`).join("");
           return `
-            <div class="dispatch-opp-item${isStarPrimary ? " star-primary" : ""}">
+            <div class="dispatch-opp-item${waiting.length ? " bridge-not-in-position" : (isStarPrimary ? " star-primary" : "")}">
               <div style="min-width:0;">
                 <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
                   <span style="font-size:12px;font-weight:700;color:var(--fg-primary);">${titleHtml}</span>
                   ${badges}${bridgeMarketBadges}
                 </div>
                 ${sub ? `<div class="card-sub">${escAttr(sub)}</div>` : ""}
+                ${waitingHtml}
                 ${activeBuildBarHtml}
               </div>
               <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
@@ -13150,7 +13301,11 @@ HTML_UI = r"""<!DOCTYPE html>
     const commBtn = document.getElementById("greload-commodities-btn");
     const submitBtn = document.getElementById("greload-submit-btn");
     if (commBtn) commBtn.style.display = isHub ? "none" : "inline-flex";
-    if (submitBtn) submitBtn.style.display = isHub ? "inline-flex" : "none";
+    // An update is sent from here; new requests are sent from the commodity menu.
+    if (submitBtn) {
+      submitBtn.style.display = (isHub || isUpd) ? "inline-flex" : "none";
+      submitBtn.textContent = isUpd ? "Update" : "Submit";
+    }
     document.getElementById("greload-build-type-row").style.display = isHub ? "none" : "block";
     document.getElementById("greload-raven-row").style.display = isHub ? "none" : "block";
     document.getElementById("greload-refuel-row").style.display = isUpd ? "none" : "block";
@@ -13716,8 +13871,10 @@ HTML_UI = r"""<!DOCTYPE html>
     }
     if (cmdrsBtn) cmdrsBtn.disabled = !ravenUrl;
     if (reloadBtn) {
-      // Request Reload posts to Galtean Dispatch, so only that tab offers it.
-      reloadBtn.style.display = (callsign && fleetMode === "dispatch") ? "" : "none";
+      // Request Reload posts to Galtean Dispatch, so only that tab offers it, and not
+      // while updating a request: that already exists and has its own Update button.
+      const updating = !!(fromReloadModal && _galteaReloadCtx && _galteaReloadCtx.mode === "update_reload");
+      reloadBtn.style.display = (callsign && fleetMode === "dispatch" && !updating) ? "" : "none";
       reloadBtn.disabled = true;
     }
     _applyHubCommFontSize();
@@ -16167,6 +16324,16 @@ class WebView2Api:
             self._heartbeat.start()
         else:
             self._heartbeat = None
+        self._atlas_routes = None
+        if CarrierRouteWatcher is not None:
+            self._atlas_routes = CarrierRouteWatcher(
+                APP_VERSION,
+                get_key=lambda: str(self.user_config.get("ananke_api_key") or "").strip(),
+                get_commanders=self._atlas_commanders,
+                copy=self.copy_to_clipboard,
+                hide_name=lambda: bool((self.user_config.get("community_sync") or {}).get("ananke_hide_cmdr")),
+                auto_copy=bool(self.user_config.get("atlas_route_auto_copy")),
+            )
         try:
             from plugin_manager import PluginManager
             self._plugins = PluginManager(
@@ -16214,6 +16381,28 @@ class WebView2Api:
             threading.Thread(target=self._timer_chime_loop, daemon=True).start()
         except Exception:
             logger.exception("Journal startup failed")
+
+    def _atlas_commanders(self):
+        """{FID: name} of the commanders whose Atlas routes can be asked for."""
+        enhanced = getattr(getattr(self, "_community_sync", None), "enhanced", None)
+        if enhanced is None:
+            return {}
+        with enhanced.lock:
+            names = dict(enhanced.cmdr_by_fid)
+        ignored = self.user_config.get("ignored_commanders") or {}
+        return {fid: name for fid, name in names.items() if fid not in ignored}
+
+    def get_atlas_routes(self):
+        watcher = getattr(self, "_atlas_routes", None)
+        return watcher.view() if watcher else {"routes": {}}
+
+    def set_atlas_route_auto_copy(self, enabled):
+        watcher = getattr(self, "_atlas_routes", None)
+        if not watcher:
+            return False
+        self.user_config["atlas_route_auto_copy"] = bool(enabled)
+        self._save_user_config()
+        return watcher.set_auto_copy(enabled)
 
     def copy_to_clipboard(self, text):
         """Copy text to the Windows clipboard via Win32 API."""
@@ -17091,11 +17280,13 @@ class WebView2Api:
                 sys_name = str(ev.get("StarSystem") or "").strip()
                 if sys_name and sys_name.lower() != "unknown":
                     resolved[cid] = (ev_ts, sys_name)
-                    pending_jump.pop(cid, None)
+                    # A location logged while a jump is still waiting to leave does not cancel it.
+                    waiting = pending_jump.get(cid)
+                    if waiting and ev_ts >= waiting[0]:
+                        pending_jump.pop(cid, None)
                     prev_rb = resolved_body.get(cid)
                     if prev_rb and prev_rb[1].lower() != sys_name.lower():
                         resolved_body.pop(cid, None)
-                        pending_body.pop(cid, None)
                 if ev_name == "CarrierJump":
                     body_name = str(ev.get("Body") or "").strip()
                     if body_name and body_name.lower() != "unknown" and sys_name and sys_name.lower() != "unknown":
@@ -17110,8 +17301,11 @@ class WebView2Api:
                     clean_body = dest_body if (dest_body and dest_body.lower() != "unknown") else ""
                     pending_body[cid] = (dep_ts, dest_sys, clean_body)
             elif ev_name == "CarrierJumpCancelled":
-                pending_jump.pop(cid, None)
-                pending_body.pop(cid, None)
+                # Only a jump that had not left yet; an earlier, finished one stands.
+                for waiting_map in (pending_jump, pending_body):
+                    waiting = waiting_map.get(cid)
+                    if waiting and ev_ts < waiting[0]:
+                        waiting_map.pop(cid, None)
             elif ev_name in ("CarrierStats", "CarrierDepositFuel"):
                 raw_fuel = ev.get("FuelLevel") if ev_name == "CarrierStats" else ev.get("Total")
                 if raw_fuel is not None:
@@ -17661,7 +17855,9 @@ class WebView2Api:
                     except json.JSONDecodeError:
                         continue
                     try:
-                        self._process_event(ev, folder, suppress_chime=suppress_chime)
+                        owners = self._journal_commanders()
+                        owners.note(path, ev)
+                        self._process_event(ev, folder, suppress_chime=suppress_chime, commander=owners.get(path))
                     except Exception as exc:
                         logger.debug("Process event error in %s: %s", path, exc)
                     if getattr(self, "_plugins", None) is not None:
@@ -17750,14 +17946,14 @@ class WebView2Api:
                 return True
         return False
 
-    def _process_event(self, ev, folder, suppress_chime=False):
+    def _process_event(self, ev, folder, suppress_chime=False, commander=""):
         event_name = ev.get("event")
         if not event_name:
             return
 
         if getattr(self, "_market_intel", None) is not None and event_name in ("Docked", "Location", "FSDJump", "CarrierLocation", "CarrierJump"):
             try:
-                self._market_intel.on_journal_event(ev, folder=folder)
+                self._market_intel.on_journal_event(ev, folder=folder, commander=commander)
             except Exception as exc:
                 logger.debug("StationMarketIntel event error: %s", exc)
 
@@ -17949,6 +18145,13 @@ class WebView2Api:
                 cfg_changed = False
                 with self.lock:
                     prev_sys = str((self.carriers.get(cid) or {}).get("system") or (self.user_config.get("carrier_last_systems") or {}).get(cid) or "").strip()
+                    # Replayed journals: a location from before a finished jump left is out of date.
+                    left = (self.user_config.get("carrier_jump_targets") or {}).get(cid) or {}
+                    arrived = str(left.get("system") or "").lower()
+                    if (0 < ev_ts < float(left.get("departure_ts") or 0) <= time.time()
+                            and prev_sys.lower() == arrived and sys_name.lower() != arrived):
+                        logger.debug("CarrierLocation: %s @ %s is from before its last jump, ignored", cid, sys_name)
+                        return
                     if cid in self.carriers:
                         self.carriers[cid]["system"] = sys_name
                         if prev_sys and prev_sys.lower() != sys_name.lower():
@@ -18010,7 +18213,8 @@ class WebView2Api:
                         if cur_sys and str(cur_sys).lower() != "unknown":
                             cfg_changed = self._remember_carrier_system(cid, cur_sys)
                     if dest_body and ev.get("BodyID") is not None:
-                        target = {"system": dest_sys, "body": dest_body, "body_id": ev.get("BodyID")}
+                        target = {"system": dest_sys, "body": dest_body, "body_id": ev.get("BodyID"),
+                                  "departure_ts": dep_ts}
                         targets = self.user_config.setdefault("carrier_jump_targets", {})
                         if targets.get(cid) != target:
                             targets[cid] = target
@@ -18113,6 +18317,9 @@ class WebView2Api:
                     if ev_ts > 0:
                         self.carriers[cid]["last_activity_ts"] = max(float(self.carriers[cid].get("last_activity_ts") or 0), ev_ts)
                     self._chime_fired[cid] = {"jump": True, "ready": True}
+                target = (self.user_config.get("carrier_jump_targets") or {}).get(cid) or {}
+                if target.pop("departure_ts", None) is not None:
+                    cfg_changed = True
                 if ev_ts > 0 and self._remember_carrier_activity(cid, ev_ts):
                     cfg_changed = True
             if cfg_changed:
@@ -18489,10 +18696,54 @@ class WebView2Api:
         with self.lock:
             return list(self.carriers.values())
 
+    def _restore_pending_jump(self, cid, entry):
+        """Put a jump that has not left yet back on an entry that lost it (dismissed card)."""
+        target = (self.user_config.get("carrier_jump_targets") or {}).get(cid) or {}
+        dep_ts = float(target.get("departure_ts") or 0)
+        if dep_ts <= time.time() or float(entry.get("departure_ts") or 0):
+            return
+        entry.update({
+            "destination": str(target.get("system") or ""),
+            "dest_body": str(target.get("body") or ""),
+            "departure_ts": dep_ts,
+            "cooldown_ts": dep_ts + 290,
+        })
+        logger.debug("Restored pending jump for %s -> %s", cid, entry["dest_body"])
+
+    def _settle_hidden_jumps(self):
+        """Record the arrival of dismissed carriers, which have no timer to do it."""
+        changed = False
+        with self.lock:
+            now = time.time()
+            for cid, target in (self.user_config.get("carrier_jump_targets") or {}).items():
+                dep_ts = float(target.get("departure_ts") or 0)
+                if not target.get("hidden") or dep_ts > now:
+                    continue
+                del target["hidden"]
+                changed = True
+                if cid in self.carriers:
+                    continue
+                self._remember_carrier_system(cid, target.get("system"))
+                self._remember_carrier_body(cid, target.get("body"))
+                logger.debug("Dismissed carrier %s arrived at %s", cid, target.get("body"))
+        if changed:
+            self._save_user_config()
+
     def dismiss_carrier(self, carrier_id):
         with self.lock:
-            self.carriers.pop(str(carrier_id), None)
+            gone = self.carriers.pop(str(carrier_id), None) or {}
+            target = (self.user_config.get("carrier_jump_targets") or {}).get(str(carrier_id)) or {}
+            pending = float(target.get("departure_ts") or 0) > time.time()
+            if pending:
+                target["hidden"] = True
+        if pending:
+            self._save_user_config()
         self._save_state()
+        logger.info(
+            "Dismissed carrier %s (pending jump to %s)",
+            gone.get("name") or carrier_id,
+            gone.get("dest_body") or gone.get("destination") or "none",
+        )
         return self.get_carriers()
 
     def get_settings(self):
@@ -19177,6 +19428,7 @@ class WebView2Api:
 
     def get_local_fleet_snapshot(self):
         """Return all known local carriers merged with saved system/body/tritium/cargo telemetry."""
+        self._settle_hidden_jumps()
         with self.lock:
             custom_names = dict(self.user_config.get("custom_carrier_names") or {})
             last_systems = dict(self.user_config.get("carrier_last_systems") or {})
@@ -19196,6 +19448,10 @@ class WebView2Api:
             if not cid_str:
                 continue
             c = active_carriers.get(cid_str, {})
+            if not c:
+                pending = {}
+                self._restore_pending_jump(cid_str, pending)
+                c = pending
             name = str(c.get("name") or custom_names.get(cid_str) or cid_str).strip()
             callsign = extract_carrier_callsign(name) if extract_carrier_callsign else ""
             if not callsign and extract_carrier_callsign:
@@ -21055,7 +21311,7 @@ class WebView2Api:
                         bid, comms = fut.result()
                         cache[bid] = (time.time(), comms)
                     except Exception as exc:
-                        logger.debug("check_hub_jobs_market_status: failed fetching project: %s", exc)
+                        logger.warning("check_hub_jobs_market_status: failed fetching a Raven Colonial project: %s", exc)
 
         statuses = {}
         for j in job_list:
@@ -21079,7 +21335,13 @@ class WebView2Api:
                 }
                 continue
             cached = cache.get(bid)
-            manifest_comms = cached[1] if cached else {}
+            if not cached:
+                # The build could not be read, so nothing is known about the market.
+                logger.debug("check_hub_jobs_market_status: %s not checked, will retry", cs)
+                statuses[cs] = {"unchecked": True, "market_set": False, "matched": 0, "total": 0,
+                                "missing": [], "market_ts": market_ts, "source": "manifest"}
+                continue
+            manifest_comms = cached[1]
             total = len(manifest_comms)
             missing = sorted(
                 disp for nk, disp in manifest_comms.items() if int(sell_orders.get(nk, 0)) <= 0
@@ -22179,6 +22441,7 @@ class WebView2Api:
         return self.get_carriers()
 
     def view_all_carriers(self):
+        self._settle_hidden_jumps()
         with self.lock:
             custom_names = self.user_config.get("custom_carrier_names") or {}
             last_systems = self.user_config.get("carrier_last_systems") or {}
@@ -22235,6 +22498,7 @@ class WebView2Api:
                         "cooldown_ts": 0,
                         "ready_cleared": True,
                     }
+                    self._restore_pending_jump(cid_str, self.carriers[cid_str])
             for cid_str, sys_name in last_systems.items():
                 cid_str = str(cid_str).strip()
                 if cid_str and cid_str not in self.carriers:
@@ -22250,6 +22514,7 @@ class WebView2Api:
                         "cooldown_ts": 0,
                         "ready_cleared": True,
                     }
+                    self._restore_pending_jump(cid_str, self.carriers[cid_str])
         self._save_state()
         logger.info("View All Carriers invoked (%d total)", len(self.carriers))
         return self.get_carriers()
@@ -23147,7 +23412,7 @@ class WebView2Api:
         if getattr(self, "_market_intel", None) is None:
             return {"stations": [], "station_priorities": prios}
         captured = self._market_intel.get_captured_stations(prios)
-        location = self._market_intel.get_latest_commander_location()
+        location = self._hauling_location()
         system = str(location.get("system") or "")
         market = self._gdr_market()
         if market is not None and system:
@@ -23375,8 +23640,10 @@ class WebView2Api:
                 other_part = f" | Other In Flight: {total_other_in_flight:,} t" if total_other_in_flight > 0 else ""
                 trit_part = f" | Tritium Refuel: +{trit_needed:,} t" if trit_needed > 0 else ""
                 filter_part = f" | Assigned Filter: {len(assigned_filter)} commodity(ies)" if assigned_filter else (f" | Excluded (other CMDRs): {len(excluded_other_assigned)}" if excluded_other_assigned else "")
+                build_sys = str(rc_data.get("system_name") or "")
+                sys_part = f" ({build_sys})" if build_sys and build_sys != "Unknown System" else ""
                 self.manifest_status = (
-                    f"{rc_data.get('build_name', 'Build')} ({rc_data.get('system_name', '')}) | "
+                    f"{rc_data.get('build_name', 'Build')}{sys_part} | "
                     f"Linked Carrier(s): {fc_label} | "
                     f"{packed['total_trips']} trip(s), {packed['total_tons']:,} t total ({src_label}){trit_part}{other_part}{filter_part}."
                 )
@@ -23596,6 +23863,16 @@ class WebView2Api:
             )
         return self._gdr_market_client
 
+    def _hauling_location(self):
+        """Where the commanders who haul are: default build commanders, not carrier alts."""
+        haulers = list(self.get_default_build_commanders())
+        main = self.get_main_default_commander()
+        if main:
+            haulers.append(main)
+        location = self._market_intel.get_commander_location(haulers)
+        logger.debug("Sourcing markets near %s (haulers: %s)", location.get("system") or "?", ", ".join(haulers) or "none set")
+        return location
+
     def _prefetch_markets(self, commodities):
         """Fetch GDR offers before taking the lock, so repacking does not wait on the network."""
         market = self._gdr_market()
@@ -23603,7 +23880,7 @@ class WebView2Api:
         if market is None or intel is None:
             return
         try:
-            market.prefetch(commodities, str(intel.get_latest_commander_location().get("system") or ""))
+            market.prefetch(commodities, str(self._hauling_location().get("system") or ""))
         except Exception as exc:
             logger.debug("GDR market prefetch failed: %s", exc)
 
@@ -23630,7 +23907,7 @@ class WebView2Api:
                 carrier_last_systems=last_sys,
                 carrier_last_bodies=last_body,
             )
-            cmdr_system = str(self._market_intel.get_latest_commander_location().get("system") or "")
+            cmdr_system = str(self._hauling_location().get("system") or "")
             market = self._gdr_market()
             if market is not None and cmdr_system:
                 try:
@@ -24994,6 +25271,8 @@ def main():
                 api._community_sync.stop()
             if getattr(api, "_heartbeat", None) is not None:
                 api._heartbeat.stop(send_shutdown=True)
+            if getattr(api, "_atlas_routes", None) is not None:
+                api._atlas_routes.stop()
             if getattr(api, "_plugins", None) is not None:
                 api._plugins.stop()
             if os.name == "nt":

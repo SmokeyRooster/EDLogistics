@@ -808,6 +808,11 @@ class EnhancedIngest:
         hit = self.consent_by_fid.get(fid)
         if hit and time.time() - hit[1] < CONSENT_TTL_S:
             return hit[0]
+        # A 403 (not linked) or a failed request is not asked again before its wait is over,
+        # however often the caller comes round
+        now = time.time()
+        if self.blocked.get(fid, 0) > now or now < self.next_try:
+            return None
         try:
             _, text, hdrs = self._call(CONSENT_URL, key, None, fid, cmdr)
             data = json.loads(text or "{}")
@@ -867,6 +872,9 @@ class EnhancedIngest:
     def _tick_live(self, key: str) -> None:
         now = time.time()
         if not self.live_fid or not key:
+            return
+        if self.blocked.get(self.live_fid, 0) > now:
+            self.live_active = False
             return
         if now >= self.live_next_poll_ts:
             try:

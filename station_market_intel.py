@@ -74,6 +74,8 @@ class StationMarketIntel:
         self.cache_path = str(cache_path or "").strip()
         self.lock = threading.RLock()
         self.latest_by_dir: dict[str, dict[str, Any]] = {}
+        # Several games can write into one folder, so location is also kept per commander.
+        self.latest_by_cmdr: dict[str, dict[str, Any]] = {}
         self.carriers_docked: dict[str, dict[str, Any]] = {}
         self.stations: dict[str, dict[str, Any]] = {}
         self._load_cache()
@@ -88,6 +90,8 @@ class StationMarketIntel:
                 with self.lock:
                     if isinstance(data.get("latest_by_dir"), dict):
                         self.latest_by_dir = data["latest_by_dir"]
+                    if isinstance(data.get("latest_by_cmdr"), dict):
+                        self.latest_by_cmdr = data["latest_by_cmdr"]
                     if isinstance(data.get("carriers_docked"), dict):
                         self.carriers_docked = data["carriers_docked"]
                     if isinstance(data.get("stations"), dict):
@@ -123,6 +127,7 @@ class StationMarketIntel:
             with self.lock:
                 payload = {
                     "latest_by_dir": self.latest_by_dir,
+                    "latest_by_cmdr": self.latest_by_cmdr,
                     "carriers_docked": self.carriers_docked,
                     "stations": self.stations,
                 }
@@ -136,7 +141,25 @@ class StationMarketIntel:
         except Exception as exc:
             logger.warning("Failed to save station_market_cache %s: %s", self.cache_path, exc)
 
-    def on_journal_event(self, ev: dict[str, Any], folder: str = "", save: bool = True) -> bool:
+    def _note_commander(self, commander: str, location: dict[str, Any]) -> None:
+        name = str(commander or "").strip().lower()
+        if not name or not location.get("system"):
+            return
+        with self.lock:
+            have = self.latest_by_cmdr.get(name) or {}
+            if str(location.get("timestamp") or "") >= str(have.get("timestamp") or ""):
+                self.latest_by_cmdr[name] = dict(location)
+
+    def get_commander_location(self, commanders: list[str]) -> dict[str, Any]:
+        """Newest location among these commanders; any commander's if none is known."""
+        with self.lock:
+            found = [dict(self.latest_by_cmdr[n]) for n in
+                     {str(c or "").strip().lower() for c in commanders or []} if n in self.latest_by_cmdr]
+        if not found:
+            return self.get_latest_commander_location()
+        return max(found, key=lambda e: str(e.get("timestamp") or ""))
+
+    def on_journal_event(self, ev: dict[str, Any], folder: str = "", save: bool = True, commander: str = "") -> bool:
         """Capture Docked, Location, CarrierLocation, and CarrierJump metadata."""
         if not isinstance(ev, dict):
             return False
@@ -167,6 +190,7 @@ class StationMarketIntel:
                         "dist_from_star_ls": dist_ls,
                         "timestamp": ts,
                     }
+                    self._note_commander(commander, self.latest_by_dir[folder])
                     changed = True
 
             if market_id and station_name:
@@ -259,6 +283,7 @@ class StationMarketIntel:
                         "dist_from_star_ls": 0.0,
                         "timestamp": ts,
                     }
+                    self._note_commander(commander, self.latest_by_dir[folder])
                     changed = True
 
         elif event_name in ("CarrierLocation", "CarrierJump"):
@@ -378,13 +403,19 @@ class StationMarketIntel:
                 for jf in logs:
                     try:
                         with open(jf, "r", encoding="utf-8", errors="ignore") as f:
+                            commander = ""
+                            wanted = ('"Docked"', '"Location"', '"FSDJump"', '"CarrierLocation"', '"CarrierJump"', '"Commander"', '"LoadGame"')
                             for line in f:
                                 s = line.strip()
-                                if not s or ('"Docked"' not in s and '"Location"' not in s and '"CarrierLocation"' not in s and '"CarrierJump"' not in s):
+                                if not s or not any(w in s for w in wanted):
                                     continue
                                 try:
                                     ev = json.loads(s)
-                                    self.on_journal_event(ev, folder=folder, save=False)
+                                    if ev.get("event") == "Commander":
+                                        commander = str(ev.get("Name") or "")
+                                    elif ev.get("event") == "LoadGame":
+                                        commander = str(ev.get("Commander") or "")
+                                    self.on_journal_event(ev, folder=folder, save=False, commander=commander)
                                 except Exception:
                                     continue
                     except Exception as exc:

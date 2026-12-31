@@ -738,11 +738,14 @@ class NavigationManager:
                 self.neutron_detour_paused = False
                 self.neutron_detour_system = ""
                 self._save_state()
+            logger.info("Neutron route %s -> %s: %d hop(s)", src, dst, len(route))
             return {"ok": True, "state": self.get_state()}
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:200]
+            logger.warning("Neutron plot %s -> %s failed: HTTP %d %s", src, dst, exc.code, body)
             return {"ok": False, "error": f"Ananke HTTP {exc.code}: {body}"}
         except Exception as exc:
+            logger.warning("Neutron plot %s -> %s failed: %s", src, dst, exc)
             return {"ok": False, "error": f"Ananke request failed: {exc}"}
 
     # ------------------------------------------------------------------
